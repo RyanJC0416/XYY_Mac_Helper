@@ -290,6 +290,9 @@ final class LauncherStore: ObservableObject {
     @Published var storageRoot: String = "" {
         didSet { UserDefaults.standard.set(storageRoot, forKey: "xyy.launcher.storageRoot") }
     }
+    @Published var autoCleanOtherBuilds: Bool = true {
+        didSet { UserDefaults.standard.set(autoCleanOtherBuilds, forKey: "xyy.launcher.autoCleanOtherBuilds") }
+    }
 
     // 运行引擎与路径（支持 CrossOver 与免费开源 Wine + Apple D3DMetal 双引擎）
     @Published var engineMode: String = "crossover" {
@@ -368,6 +371,9 @@ final class LauncherStore: ObservableObject {
     init() {
         let d = UserDefaults.standard
         if let v = d.string(forKey: "xyy.launcher.storageRoot") { storageRoot = v }
+        if d.object(forKey: "xyy.launcher.autoCleanOtherBuilds") != nil {
+            autoCleanOtherBuilds = d.bool(forKey: "xyy.launcher.autoCleanOtherBuilds")
+        }
         if let v = d.string(forKey: "xyy.launcher.engineMode"), (v == "crossover" || v == "wine") { engineMode = v }
         if let v = d.string(forKey: "xyy.launcher.crossoverPath"), !v.isEmpty { crossoverPath = v }
         if let v = d.string(forKey: "xyy.launcher.winePath") { winePath = v }
@@ -634,7 +640,11 @@ final class LauncherStore: ObservableObject {
         var args = ["sync", "--branch", selectedBranch, "--stream"]
         if !storageRoot.isEmpty { args.append(contentsOf: ["--storage-root", storageRoot]) }
         if !revision.isEmpty { args.append(contentsOf: ["--revision", revision]) }
-        if fix { args.append("--fix") }
+        if fix {
+            args.append("--fix")
+        } else {
+            args.append(autoCleanOtherBuilds ? "--clean-others" : "--no-clean-others")
+        }
         let title = fix
             ? "校验并按需修复 \(selectedBranch)"
             : "拉取更新 \(selectedBranch)\(revision.isEmpty ? "（最新）" : " r\(revision)")"

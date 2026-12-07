@@ -1,5 +1,11 @@
 # XYY_Mac_Helper Changelog
 
+## v2.17.3 - 2026-12-07 - 打包版拉取后自动清理其他旧版本开关
+
+- **打包版客户端自动释放旧版本空间（`Resources/launcher/xyy_launcher.py` / `Sources/LauncherClient.swift` / `Sources/Views/LauncherView.swift`）**：
+  - 在 `⌘7`「版本列表」卡片底栏新增 **「拉取新版本后自动清理其他旧分支/旧包」** 勾选开关（默认开启，可按需关闭，偏好持久化）。
+  - 每次拉取/切换分支成功后，自动扫描存放根目录并删除其余直属 `Game_*` 旧分支包体目录（严格限定目录名与层级且跳过符号链接，不误删个人目录），并在日志中输出释放空间统计。
+
 ## v2.17.2 - 2026-12-07 - 同步上游 Unity MCP 迭代与精简 macOS 补丁
 
 - **同步 `unity_mcp_macos.json` 适配上游重构（`Resources/patches/unity_mcp_macos.json` / `Sources/FilePatcher.swift`）**：

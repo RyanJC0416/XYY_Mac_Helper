@@ -525,29 +525,36 @@ struct LauncherView: View {
                     )
                 }
 
-                // 轻量化底栏：存放路径（单行可改）+ 计数
-                HStack(spacing: 8) {
-                    Image(systemName: "internaldrive")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    Text(displayStoragePath)
-                        .font(Theme.monoSmall)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Button("更改…") {
-                        pickStorageRoot()
-                    }
-                    .controlSize(.mini)
-                    .disabled(store.isRunningTask)
-
-                    Spacer()
-
-                    if !filteredRevisions.isEmpty {
-                        Text("共 \(filteredRevisions.count) 个版本")
+                // 轻量化底栏：存放路径（单行可改）+ 自动清理开关 + 计数
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "internaldrive")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
+                        Text(displayStoragePath)
+                            .font(Theme.monoSmall)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Button("更改…") {
+                            pickStorageRoot()
+                        }
+                        .controlSize(.mini)
+                        .disabled(store.isRunningTask)
+
+                        Spacer()
+
+                        if !filteredRevisions.isEmpty {
+                            Text("共 \(filteredRevisions.count) 个版本")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
                     }
+
+                    Toggle("拉取新版本后自动清理其他旧分支/旧包（仅保留当前一份，省约 20 GB/份）", isOn: $store.autoCleanOtherBuilds)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .toggleStyle(.checkbox)
                 }
             }
         }

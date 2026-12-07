@@ -1835,6 +1835,40 @@ def op_revisions(workspace: str, branch: str, limit: int = 80, base_url_override
     }
 
 
+def _cleanup_other_builds(storage_root: str, keep_dir_name: str, emitter: EventEmitter) -> tuple[int, int]:
+    """Delete sibling Game_* build directories under storage_root after a successful sync."""
+    sroot_abs = os.path.abspath(os.path.expanduser(storage_root))
+    if not os.path.isdir(sroot_abs) or not keep_dir_name.startswith("Game_"):
+        return 0, 0
+    removed_names: list[str] = []
+    freed_bytes = 0
+    try:
+        entries = list(os.scandir(sroot_abs))
+    except OSError:
+        return 0, 0
+    for ent in entries:
+        if not ent.name.startswith("Game_") or ent.name == keep_dir_name:
+            continue
+        if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+            continue
+        full = os.path.abspath(ent.path)
+        if os.path.dirname(full) != sroot_abs:
+            continue
+        sz = dir_size_bytes(full)
+        try:
+            shutil.rmtree(full)
+            removed_names.append(ent.name)
+            freed_bytes += sz
+        except OSError as exc:
+            emitter.log("WARN", f"自动清理旧版本 {ent.name} 失败：{exc}")
+    if removed_names:
+        emitter.log(
+            "OK",
+            f"已自动清理 {len(removed_names)} 个其他旧版本目录（{', '.join(removed_names)}），释放 {format_size(freed_bytes)} 空间",
+        )
+    return len(removed_names), freed_bytes
+
+
 def op_sync(
     workspace: str,
     storage_root: str,
@@ -1844,6 +1878,7 @@ def op_sync(
     emitter: EventEmitter,
     cancel_evt: threading.Event,
     base_url_override: str = "",
+    clean_others: bool = True,
 ) -> dict[str, Any]:
     cfg = load_dist_config(workspace, base_url_override=base_url_override)
     if not cfg["base_url"]:
@@ -2010,6 +2045,8 @@ def op_sync(
         ).save(state_path)
         shutil.rmtree(temp_dir, ignore_errors=True)
         emitter.log("OK", f"本地已是 r{target_manifest.revision}，全部文件一致无需更新")
+        if clean_others:
+            _cleanup_other_builds(sroot, branch_dir_name(bpath), emitter)
         local_info = inspect_local_repo(repo_dir, cfg["exec_path"])
         res = {"success": True, "branch": bpath, "local": local_info, "message": f"已是最新：r{target_manifest.revision}"}
         emitter.emit("result", **res)
@@ -2077,6 +2114,8 @@ def op_sync(
     ).save(state_path)
 
     emitter.log("OK", f"拉取完成：当前版本 r{target_manifest.revision}（零临时包冗余，实际占盘约 {format_size(target_manifest.total_bytes)}）")
+    if clean_others:
+        _cleanup_other_builds(sroot, branch_dir_name(bpath), emitter)
     local_info = inspect_local_repo(repo_dir, cfg["exec_path"])
     msg = f"已就绪：{bpath} r{target_manifest.revision}"
     res = {"success": True, "branch": bpath, "local": local_info, "message": msg}
@@ -2416,6 +2455,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_sy.add_argument("--branch", default="trunk")
     p_sy.add_argument("--revision", default="")
     p_sy.add_argument("--fix", action="store_true")
+    p_sy.add_argument("--clean-others", action="store_true", default=True)
+    p_sy.add_argument("--no-clean-others", dest="clean_others", action="store_false")
     p_sy.add_argument("--stream", action="store_true")
     p_sy.add_argument("--json", action="store_true")
 
@@ -2484,6 +2525,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             res = op_sync(
                 args.workspace, args.storage_root, args.branch, args.revision, args.fix,
                 emitter, cancel_evt, base_url_override=args.base_url,
+                clean_others=args.clean_others,
             )
         elif args.cmd == "launch":
             res = op_launch(
