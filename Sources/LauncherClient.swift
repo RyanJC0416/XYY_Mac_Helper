@@ -21,6 +21,7 @@ struct LauncherLocalInfo: Codable, Equatable, Sendable {
 
 struct LauncherStatusResult: Codable, Equatable, Sendable {
     let success: Bool
+    let engine: String?
     let config_path: String
     let config_exists: Bool
     let remote_url: String
@@ -31,7 +32,14 @@ struct LauncherStatusResult: Codable, Equatable, Sendable {
     let svn_bin: String
     let svn_version: String
     let crossover_installed: Bool
+    let crossover_path: String?
     let crossover_version: String
+    let wine_installed: Bool?
+    let wine_path: String?
+    let wine_bin: String?
+    let wine_version: String?
+    let d3dmetal_installed: Bool?
+    let d3dmetal_path: String?
     let bottles: [String]
     let bottle_name: String
     let bottle_exists: Bool
@@ -283,7 +291,18 @@ final class LauncherStore: ObservableObject {
         didSet { UserDefaults.standard.set(storageRoot, forKey: "xyy.launcher.storageRoot") }
     }
 
-    // CrossOver 高性能默认档位（D3DMetal + MetalFX + MSync + Rosetta AVX2 + 1x 1080p）
+    // 运行引擎与路径（支持 CrossOver 与免费开源 Wine + Apple D3DMetal 双引擎）
+    @Published var engineMode: String = "crossover" {
+        didSet { UserDefaults.standard.set(engineMode, forKey: "xyy.launcher.engineMode") }
+    }
+    @Published var crossoverPath: String = "/Applications/CrossOver.app" {
+        didSet { UserDefaults.standard.set(crossoverPath, forKey: "xyy.launcher.crossoverPath") }
+    }
+    @Published var winePath: String = "" {
+        didSet { UserDefaults.standard.set(winePath, forKey: "xyy.launcher.winePath") }
+    }
+
+    // CrossOver 高性能默认档位（D3DMetal + MetalFX + MSync + Rosetta AVX2 + 1x 900p）
     @Published var bottleName: String = "XYY_Client" {
         didSet { UserDefaults.standard.set(bottleName, forKey: "xyy.launcher.bottleName") }
     }
@@ -349,6 +368,9 @@ final class LauncherStore: ObservableObject {
     init() {
         let d = UserDefaults.standard
         if let v = d.string(forKey: "xyy.launcher.storageRoot") { storageRoot = v }
+        if let v = d.string(forKey: "xyy.launcher.engineMode"), (v == "crossover" || v == "wine") { engineMode = v }
+        if let v = d.string(forKey: "xyy.launcher.crossoverPath"), !v.isEmpty { crossoverPath = v }
+        if let v = d.string(forKey: "xyy.launcher.winePath") { winePath = v }
         if let v = d.string(forKey: "xyy.launcher.bottleName"), !v.isEmpty { bottleName = v }
         if let v = d.string(forKey: "xyy.launcher.graphicsBackend"), !v.isEmpty { graphicsBackend = v }
         if d.object(forKey: "xyy.launcher.enableMSync") != nil { enableMSync = d.bool(forKey: "xyy.launcher.enableMSync") }
@@ -363,6 +385,21 @@ final class LauncherStore: ObservableObject {
 
     var isGameRunning: Bool { status?.running ?? false }
     var isInstalled: Bool { status?.local.exec_exists ?? false }
+    var isWineMode: Bool { engineMode == "wine" }
+    var isActiveEngineReady: Bool {
+        guard let st = status else { return false }
+        return isWineMode ? (st.wine_installed == true) : st.crossover_installed
+    }
+    var activeEngineLabel: String {
+        guard let st = status else { return isWineMode ? "Wine + D3DMetal" : "CrossOver" }
+        if isWineMode {
+            if st.wine_installed == true {
+                return st.d3dmetal_installed == true ? "Wine + D3DMetal" : "开源 Wine（缺 D3DMetal）"
+            }
+            return "未安装开源 Wine"
+        }
+        return st.crossover_installed ? "CrossOver \(st.crossover_version)" : "未安装 CrossOver"
+    }
     var hasLocalFiles: Bool {
         (status?.local.has_files ?? false)
             || isInstalled
@@ -371,9 +408,57 @@ final class LauncherStore: ObservableObject {
     }
     var currentLocalRevision: String { status?.local.revision ?? "" }
 
+    /// 供未安装 CrossOver 的用户一键复制给本机 AI Agent 自动部署免费 Wine + Apple D3DMetal (GPTK)
+    var wineAgentInstallPrompt: String {
+        let currentWine = winePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetWineHint = currentWine.isEmpty ? "/Applications/Wine Crossover.app" : currentWine
+        return """
+        请帮我在这台 Apple Silicon Mac 上免费部署「开源 Wine + Apple 官方免费 D3DMetal (Game Porting Toolkit)」，作为 XYY_Mac_Helper 打包版的运行引擎（替代收费 CrossOver）。请按以下 4 步自动执行并在需要我手动下载苹果官网 DMG 时暂停提示我：
+
+        ### 第 1 步：检查 Rosetta 2 与 Homebrew
+        1. 若未安装 Rosetta 2，执行：`softwareupdate --install-rosetta --agree-to-license`
+        2. 检查 `brew --version`，若未安装 Homebrew 请引导我安装。
+
+        ### 第 2 步：安装免费开源 Wine-CrossOver（LGPL，自带 MSync）
+        执行以下命令安装社区维护的开源 Wine-CrossOver 到 `/Applications/Wine Crossover.app`：
+        ```bash
+        brew tap gcenx/wine
+        brew install --cask --no-quarantine gcenx/wine/wine-crossover
+        ```
+        确认二进制存在：`ls -la "/Applications/Wine Crossover.app/Contents/SharedSupport/wine/bin/wine"`
+
+        ### 第 3 步：集成 Apple 官方免费 D3DMetal（Game Porting Toolkit）
+        1. 先检查我本机 `~/Downloads` 或 `/Volumes` 是否已有 Apple 的 `Game_Porting_Toolkit*.dmg` / `Evaluation environment for Windows games*`。
+        2. 如果没有，请暂停并引导我打开苹果开发者下载页免费登录下载最新 **Game Porting Toolkit** DMG：
+           `https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit`
+        3. 下载并双击挂载该 DMG 后，将里面的 `redist/lib`（包含 `external/D3DMetal.framework`、`libd3dshared.dylib` 和 `wine/x86_64-windows/*.dll`）通过 `ditto` 拷入 Wine 或 Helper 专用目录（二选一，推荐方式 A）：
+           - **方式 A（推荐，直接写入 Wine Crossover.app）**：
+             ```bash
+             VOL=$(ls -d /Volumes/Evaluation* 2>/dev/null | head -n 1)
+             ditto "$VOL/redist/lib" "/Applications/Wine Crossover.app/Contents/SharedSupport/wine/lib"
+             ```
+           - **方式 B（不改 .app，写入 Helper 独立目录）**：
+             ```bash
+             VOL=$(ls -d /Volumes/Evaluation* 2>/dev/null | head -n 1)
+             mkdir -p "$HOME/Library/Application Support/XYY_Mac_Helper/launcher/gptk"
+             ditto "$VOL/redist/lib" "$HOME/Library/Application Support/XYY_Mac_Helper/launcher/gptk/lib"
+             ```
+
+        ### 第 4 步：自动写入 XYY_Mac_Helper 配置并复检
+        执行以下命令把 Helper 切到免费 Wine + D3DMetal 模式并验收：
+        ```bash
+        defaults write local.tools.xyy-mac-helper xyy.launcher.engineMode -string "wine"
+        defaults write local.tools.xyy-mac-helper xyy.launcher.winePath -string "\(targetWineHint)"
+        defaults write local.tools.xyy-mac-helper xyy.launcher.windowMode -string "fullscreen"
+        python3 /Applications/XYY_Mac_Helper.app/Contents/Resources/launcher/xyy_launcher.py status --engine wine --wine-path "\(targetWineHint)" --json
+        ```
+        请确认输出中 `wine_installed: true` 且 `d3dmetal_installed: true`，然后告诉我回到 XYY_Mac_Helper 点击「我已装好，立即复检」即可直接启动打包版。
+        """
+    }
+
     var perfPresetSummary: String {
-        var parts = [graphicsBackend.uppercased()]
-        if graphicsBackend == "d3dmetal" && enableMetalFX { parts.append("MetalFX") }
+        var parts = [isWineMode ? (status?.d3dmetal_installed == true ? "D3DMetal(GPTK)" : "Wine") : graphicsBackend.uppercased()]
+        if (isWineMode || graphicsBackend == "d3dmetal") && enableMetalFX { parts.append("MetalFX") }
         if enableMSync { parts.append("MSync") }
         if enableAVX { parts.append("AVX2") }
         parts.append(highResMode ? "Retina" : "1x")
@@ -474,7 +559,9 @@ final class LauncherStore: ObservableObject {
         guard !workspace.isEmpty else { return }
         loadingStatus = true
         defer { loadingStatus = false }
-        var args = ["status", "--json", "--branch", selectedBranch, "--bottle", bottleName]
+        var args = ["status", "--json", "--branch", selectedBranch, "--bottle", bottleName, "--engine", engineMode]
+        if !crossoverPath.isEmpty { args.append(contentsOf: ["--crossover-path", crossoverPath]) }
+        if !winePath.isEmpty { args.append(contentsOf: ["--wine-path", winePath]) }
         if !storageRoot.isEmpty {
             args.append(contentsOf: ["--storage-root", storageRoot])
         }
@@ -565,6 +652,7 @@ final class LauncherStore: ObservableObject {
         var args = [
             "launch",
             "--branch", selectedBranch,
+            "--engine", engineMode,
             "--bottle", bottleName,
             "--backend", graphicsBackend,
             enableMSync ? "--msync" : "--no-msync",
@@ -574,6 +662,8 @@ final class LauncherStore: ObservableObject {
             "--window-mode", windowMode,
             "--stream",
         ]
+        if !crossoverPath.isEmpty { args.append(contentsOf: ["--crossover-path", crossoverPath]) }
+        if !winePath.isEmpty { args.append(contentsOf: ["--wine-path", winePath]) }
         if !storageRoot.isEmpty { args.append(contentsOf: ["--storage-root", storageRoot]) }
         if enableMetalHud { args.append("--metal-hud") }
         if highResMode { args.append("--high-res") }
@@ -586,7 +676,8 @@ final class LauncherStore: ObservableObject {
         if !extraArgs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             args.append(contentsOf: ["--extra-args", extraArgs.trimmingCharacters(in: .whitespacesAndNewlines)])
         }
-        let ok = await runStreamingTask(workspace: workspace, title: "通过 CrossOver 启动打包版 (\(graphicsBackend.uppercased()))", args: args)
+        let engineTag = isWineMode ? "开源 Wine" : "CrossOver (\(graphicsBackend.uppercased()))"
+        let ok = await runStreamingTask(workspace: workspace, title: "通过 \(engineTag) 启动打包版", args: args)
         if ok {
             try? await Task.sleep(for: .seconds(1.5))
             await refreshStatus(workspace: workspace, alsoFetchRemote: false)
@@ -640,7 +731,7 @@ final class LauncherStore: ObservableObject {
             let res = try await bridge.runJSON(
                 LauncherPlayerLogResult.self,
                 workspace: workspace,
-                subcommandArgs: ["player-log", "--bottle", bottleName, "--tail", "150", "--json"]
+                subcommandArgs: ["player-log", "--bottle", bottleName, "--engine", engineMode, "--tail", "150", "--json"]
             )
             self.playerLogPath = res.path
             self.playerLogContent = res.content

@@ -1,5 +1,12 @@
 # XYY_Mac_Helper Changelog
 
+## v2.17.1 - 2026-12-07 - 打包版双引擎支持（免费开源 Wine + Apple D3DMetal 备选与自定义路径）
+
+- **免费开源 Wine + Apple D3DMetal (GPTK) 备选引擎（`Resources/launcher/xyy_launcher.py` / `Sources/LauncherClient.swift` / `Sources/Views/LauncherView.swift`）**：
+  - 「运行引擎与配置」新增 **`CrossOver` | `Wine + D3DMetal`** 双引擎切换，并支持手动选择或输入自定义 **CrossOver 路径** 与 **Wine 路径**（留空自动探测 `/Applications/Wine Crossover.app`、`/Applications/Wine Stable.app`、Homebrew `wine64`/`wine`）。
+  - 自动探测 Wine 内置或 `~/Library/Application Support/XYY_Mac_Helper/launcher/gptk/lib` 下的 `D3DMetal.framework`，首次启动自动初始化独立 64 位 Wine Prefix（`~/Library/Application Support/XYY_Mac_Helper/launcher/prefixes/XYY_Client`），注入 `WINEMSYNC=1`、`D3DM_ENABLE_METALFX=1`、`ROSETTA_ADVERTISE_AVX=1`、`RetinaMode=N` 与 `DYLD_FALLBACK_LIBRARY_PATH` / `WINEDLLPATH`，并支持查容器内 `Player.log`。
+  - 未安装 CrossOver 或 Wine/D3DMetal 缺失时，顶部提示条与右侧卡片均提供一键切换备选引擎与 **「Agent 安装提示词…」** 弹窗（内置完整 `gcenx/wine/wine-crossover` + Apple 官方免费 Game Porting Toolkit 安装指引，支持一键复制给本机 AI Agent 与「我已装好，立即复检」）。
+
 ## v2.17.0 - 2026-12-06 - 原生打包版客户端（QAGM HTTP 分发 + CrossOver 高性能跑测）
 
 - **原生打包版客户端（`Resources/launcher/xyy_launcher.py` / `Sources/LauncherClient.swift` / `Sources/Views/LauncherView.swift`，`⌘7`）**：

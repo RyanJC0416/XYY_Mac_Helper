@@ -13,6 +13,17 @@ private enum LauncherBuildFilter: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
+private enum LauncherEngineOption: String, CaseIterable, Identifiable, Hashable {
+    case crossover, wine
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .crossover: return "CrossOver"
+        case .wine: return "Wine + D3DMetal"
+        }
+    }
+}
+
 /// 打包版客户端（QAGM HTTP 分发 + CrossOver 高性能跑测）精简原生工作台
 struct LauncherView: View {
     @EnvironmentObject var state: AppState
@@ -22,6 +33,8 @@ struct LauncherView: View {
     @State private var buildFilter: LauncherBuildFilter = .all
     @State private var showAdvancedPerf: Bool = false
     @State private var showPlayerLogSheet: Bool = false
+    @State private var showWineAgentSheet: Bool = false
+    @State private var copiedWinePrompt: Bool = false
     @State private var logDrawerHeight: CGFloat = 170
     @State private var logDragStartHeight: CGFloat? = nil
     @State private var showFixConfirm: Bool = false
@@ -82,11 +95,7 @@ struct LauncherView: View {
         if !latestRevision.isEmpty {
             parts.append(store.currentLocalRevision == latestRevision && store.isInstalled ? "已是最新" : "最新 r\(latestRevision)")
         }
-        if st.crossover_installed {
-            parts.append("CrossOver \(st.crossover_version)")
-        } else {
-            parts.append("未安装 CrossOver")
-        }
+        parts.append(store.activeEngineLabel)
         return parts.joined(separator: " · ")
     }
 
@@ -156,7 +165,7 @@ struct LauncherView: View {
                     .buttonStyle(HIGProminentButtonStyle())
                     .controlSize(.small)
                     .fixedSize()
-                    .disabled(store.isRunningTask || !store.isInstalled || store.status?.crossover_installed != true)
+                    .disabled(store.isRunningTask || !store.isInstalled || !store.isActiveEngineReady)
 
                     // 刷新版本列表
                     Button {
@@ -285,6 +294,9 @@ struct LauncherView: View {
         .sheet(isPresented: $showPlayerLogSheet) {
             playerLogSheet
         }
+        .sheet(isPresented: $showWineAgentSheet) {
+            wineAgentInstallSheet
+        }
         .alert("确认校验并修复本地打包目录？", isPresented: $showFixConfirm) {
             Button("取消", role: .cancel) {}
             Button("校验并修复", role: .destructive) {
@@ -308,24 +320,68 @@ struct LauncherView: View {
     @ViewBuilder
     private var environmentAlerts: some View {
         if let st = store.status {
-            if !st.crossover_installed {
+            if !store.isWineMode && !st.crossover_installed {
                 alertStrip(
                     icon: "exclamationmark.triangle.fill",
                     color: .red,
-                    text: "未在 /Applications/CrossOver.app 检测到 CrossOver，请安装 CrossOver 25/26 后再启动 .exe 打包版。"
-                )
+                    text: "未在 \(store.crossoverPath) 检测到 CrossOver，可在右侧重选路径或改用免费开源 Wine + Apple D3DMetal 备选方案。"
+                ) {
+                    Button("改用免费 Wine 备选") {
+                        store.engineMode = "wine"
+                        Task {
+                            await store.refreshStatus(workspace: workspaceRoot, alsoFetchRemote: false)
+                            if store.status?.wine_installed != true || store.status?.d3dmetal_installed != true {
+                                showWineAgentSheet = true
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    Button("Agent 安装提示词…") {
+                        showWineAgentSheet = true
+                    }
+                    .controlSize(.small)
+                }
+            } else if store.isWineMode && st.wine_installed != true {
+                alertStrip(
+                    icon: "wand.and.stars",
+                    color: .orange,
+                    text: "已启用免费「Wine + D3DMetal」备选模式，尚未检测到开源 Wine，请手动选择 Wine 路径或把安装提示词复制给 Agent 自动装好。"
+                ) {
+                    Button("打开 Agent 安装提示词…") {
+                        showWineAgentSheet = true
+                    }
+                    .controlSize(.small)
+                }
+            } else if store.isWineMode && st.wine_installed == true && st.d3dmetal_installed != true {
+                alertStrip(
+                    icon: "bolt.trianglebadge.exclamationmark",
+                    color: .orange,
+                    text: "已检测到开源 Wine，但尚未装入 Apple 官方免费 D3DMetal (GPTK)，建议补装以获得接近 CrossOver 的满血帧率。"
+                ) {
+                    Button("补装 D3DMetal 提示词…") {
+                        showWineAgentSheet = true
+                    }
+                    .controlSize(.small)
+                }
             }
             if !st.config_exists {
                 alertStrip(
                     icon: "doc.badge.ellipsis",
                     color: .orange,
                     text: "未在工作区找到 client/dev/tools/qagm/Build/launcher.conf，请先确认「设置」中的工程路径已同步。"
-                )
+                ) {
+                    EmptyView()
+                }
             }
         }
     }
 
-    private func alertStrip(icon: String, color: Color, text: String) -> some View {
+    private func alertStrip<Actions: View>(
+        icon: String,
+        color: Color,
+        text: String,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: icon)
@@ -334,6 +390,7 @@ struct LauncherView: View {
                 Text(text)
                     .font(.system(size: 11.5))
                 Spacer()
+                actions()
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
@@ -512,16 +569,96 @@ struct LauncherView: View {
         }
     }
 
-    // MARK: - Right Card: Streamlined CrossOver Runner Config
+    // MARK: - Right Card: Dual Engine (CrossOver / Free Wine + D3DMetal) Config
+
+    private var engineSelectionBinding: Binding<LauncherEngineOption> {
+        Binding(
+            get: { store.engineMode == "wine" ? .wine : .crossover },
+            set: { newVal in
+                store.engineMode = newVal.rawValue
+                Task { await store.refreshStatus(workspace: workspaceRoot, alsoFetchRemote: false) }
+            }
+        )
+    }
 
     private var crossoverCard: some View {
         Card(
-            title: "CrossOver 运行配置",
+            title: "运行引擎与配置",
             icon: "hare.fill",
             subtitle: store.perfPresetSummary
         ) {
             VStack(alignment: .leading, spacing: 10) {
-                // 仅保留最常改的 3 项日常控制
+                // 引擎切换：CrossOver vs 免费开源 Wine + D3DMetal
+                HIGSegmentBar(
+                    items: LauncherEngineOption.allCases,
+                    selection: engineSelectionBinding,
+                    title: { $0.label }
+                )
+
+                // 引擎路径选择（CrossOver 路径 或 Wine 路径）
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        StatusDot(on: store.isActiveEngineReady, size: 6)
+                        Text(store.isWineMode ? "Wine 路径" : "CrossOver 路径")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if store.isWineMode {
+                            let d3dOK = store.status?.d3dmetal_installed == true
+                            Pill(text: d3dOK ? "D3DMetal 就绪" : "缺 D3DMetal", color: d3dOK ? .green : .orange)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        if store.isWineMode {
+                            TextField("自动检测 Wine Crossover.app / wine", text: $store.winePath)
+                                .font(Theme.monoSmall)
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit {
+                                    Task { await store.refreshStatus(workspace: workspaceRoot, alsoFetchRemote: false) }
+                                }
+                            Button("选择…") {
+                                pickEnginePath(isWine: true)
+                            }
+                            .controlSize(.small)
+                        } else {
+                            TextField("/Applications/CrossOver.app", text: $store.crossoverPath)
+                                .font(Theme.monoSmall)
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit {
+                                    Task { await store.refreshStatus(workspace: workspaceRoot, alsoFetchRemote: false) }
+                                }
+                            Button("选择…") {
+                                pickEnginePath(isWine: false)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    if store.isWineMode {
+                        HStack(spacing: 6) {
+                            if let detected = store.status?.wine_path, !detected.isEmpty, store.winePath.isEmpty {
+                                Text("已自动识别：\(detected)")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+                            Button {
+                                showWineAgentSheet = true
+                            } label: {
+                                Label("Agent 安装提示词…", systemImage: "text.bubble")
+                                    .font(.system(size: 10.5))
+                            }
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+
+                Divider()
+
+                // 日常高频控制
                 HStack(spacing: 8) {
                     Text("分辨率")
                         .font(.system(size: 12))
@@ -537,17 +674,19 @@ struct LauncherView: View {
                     .labelsHidden()
                 }
 
-                HStack(spacing: 8) {
-                    Text("图形后端")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 60, alignment: .leading)
-                    Picker("", selection: $store.graphicsBackend) {
-                        Text("D3DMetal（推荐）").tag("d3dmetal")
-                        Text("DXMT（纯 DX11）").tag("dxmt")
-                        Text("DXVK（Vulkan）").tag("dxvk")
+                if !store.isWineMode {
+                    HStack(spacing: 8) {
+                        Text("图形后端")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 60, alignment: .leading)
+                        Picker("", selection: $store.graphicsBackend) {
+                            Text("D3DMetal（推荐）").tag("d3dmetal")
+                            Text("DXMT（纯 DX11）").tag("dxmt")
+                            Text("DXVK（Vulkan）").tag("dxvk")
+                        }
+                        .labelsHidden()
                     }
-                    .labelsHidden()
                 }
 
                 Toggle("显示 Metal 性能 HUD（帧率 / GPU 耗时）", isOn: $store.enableMetalHud)
@@ -560,14 +699,14 @@ struct LauncherView: View {
                 DisclosureGroup(isExpanded: $showAdvancedPerf) {
                     VStack(alignment: .leading, spacing: 9) {
                         HStack(spacing: 6) {
-                            Text("独立容器")
+                            Text(store.isWineMode ? "Prefix 名" : "独立容器")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                                 .frame(width: 60, alignment: .leading)
                             TextField("XYY_Client", text: $store.bottleName)
                                 .font(Theme.monoSmall)
                                 .textFieldStyle(.roundedBorder)
-                            if let bottles = store.status?.bottles, !bottles.isEmpty {
+                            if !store.isWineMode, let bottles = store.status?.bottles, !bottles.isEmpty {
                                 Menu {
                                     Button("使用独立容器 XYY_Client") { store.bottleName = "XYY_Client" }
                                     Divider()
@@ -602,7 +741,7 @@ struct LauncherView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Toggle("MSync 原生同步（WINEMSYNC=1）", isOn: $store.enableMSync)
                             Toggle("MetalFX 超分加速", isOn: $store.enableMetalFX)
-                                .disabled(store.graphicsBackend != "d3dmetal")
+                                .disabled(!store.isWineMode && store.graphicsBackend != "d3dmetal")
                             Toggle("Rosetta AVX2 指令加速", isOn: $store.enableAVX)
                             Toggle("Retina 2x 高分（关闭更流畅）", isOn: $store.highResMode)
                         }
@@ -633,6 +772,24 @@ struct LauncherView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    private func pickEnginePath(isWine: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.treatsFilePackagesAsDirectories = false
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.prompt = isWine ? "选择 Wine 应用或可执行文件" : "选择 CrossOver.app"
+        if panel.runModal() == .OK, let url = panel.url {
+            if isWine {
+                store.winePath = url.path
+            } else {
+                store.crossoverPath = url.path
+            }
+            Task { await store.refreshStatus(workspace: workspaceRoot, alsoFetchRemote: false) }
         }
     }
 
@@ -805,6 +962,80 @@ struct LauncherView: View {
             .frame(height: logDrawerHeight)
             .background(Theme.canvasBackground)
         }
+    }
+
+    // MARK: - Free Wine + D3DMetal Agent Install Sheet
+
+    private var wineAgentInstallSheet: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "wand.and.stars")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.purple)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("免费开源 Wine + Apple D3DMetal (GPTK) · Agent 安装提示词")
+                        .font(.system(size: 13.5, weight: .semibold))
+                    Text("点击「一键复制给 Agent」，直接粘贴到你本机的 AI Agent（Antigravity / Cursor / Claude Code）即可全自动安装并写好路径。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(14)
+
+            Divider()
+
+            TextEditor(text: .constant(store.wineAgentInstallPrompt))
+                .font(Theme.monoSmall)
+                .scrollContentBackground(.hidden)
+                .padding(10)
+                .background(Theme.canvasBackground)
+
+            Divider()
+
+            HStack(spacing: 10) {
+                if let st = store.status {
+                    Pill(text: st.wine_installed == true ? "Wine 已就绪" : "未装 Wine", color: st.wine_installed == true ? .green : .orange)
+                    Pill(text: st.d3dmetal_installed == true ? "D3DMetal 已就绪" : "未装 D3DMetal", color: st.d3dmetal_installed == true ? .green : .orange)
+                }
+                Spacer()
+                Button("我已装好，立即复检") {
+                    Task {
+                        store.engineMode = "wine"
+                        await store.refreshStatus(workspace: workspaceRoot, alsoFetchRemote: false)
+                        if store.status?.wine_installed == true {
+                            showWineAgentSheet = false
+                            store.showNotice("已检测到开源 Wine（\(store.activeEngineLabel)），可直接启动跑测！", isError: false)
+                        } else {
+                            store.showNotice("暂未检测到开源 Wine，请确认 Agent 已完成安装或在右侧手动选择 Wine 路径。", isError: true)
+                        }
+                    }
+                }
+                .controlSize(.small)
+
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(store.wineAgentInstallPrompt, forType: .string)
+                    copiedWinePrompt = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                        copiedWinePrompt = false
+                    }
+                } label: {
+                    Label(copiedWinePrompt ? "已复制提示词" : "一键复制给 Agent", systemImage: copiedWinePrompt ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(HIGProminentButtonStyle())
+                .controlSize(.small)
+
+                Button("关闭") {
+                    showWineAgentSheet = false
+                }
+                .controlSize(.small)
+            }
+            .padding(12)
+            .background(Theme.cardBackground)
+        }
+        .frame(width: 720, height: 540)
     }
 
     // MARK: - Player.log Sheet

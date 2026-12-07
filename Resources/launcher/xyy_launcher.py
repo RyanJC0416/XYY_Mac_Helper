@@ -48,8 +48,9 @@ LAUNCHER_STATE_DIR = os.path.join(APP_SUPPORT_DIR, "launcher")
 LAUNCHER_STATE_PATH = os.path.join(LAUNCHER_STATE_DIR, "state.json")
 
 CROSSOVER_APP = "/Applications/CrossOver.app"
-CROSSOVER_BIN_DIR = os.path.join(CROSSOVER_APP, "Contents/SharedSupport/CrossOver/bin")
 CROSSOVER_BOTTLES_DIR = os.path.expanduser("~/Library/Application Support/CrossOver/Bottles")
+WINE_PREFIXES_DIR = os.path.join(LAUNCHER_STATE_DIR, "prefixes")
+GPTK_DEFAULT_DIR = os.path.join(LAUNCHER_STATE_DIR, "gptk")
 DEFAULT_BOTTLE_NAME = "XYY_Client"
 
 # Protocol constants (strictly matching WinExe/DistCommon.cs.txt)
@@ -1286,14 +1287,23 @@ def _resolve_target_manifest(
 
 
 # ---------------------------------------------------------------------------
-# CrossOver 26.1 Best-Performance Bottle & Runner
+# CrossOver 26.1 & Free Open-Source Wine + Apple D3DMetal (GPTK) Runners
 # ---------------------------------------------------------------------------
 
-def inspect_crossover() -> dict[str, Any]:
-    installed = os.path.isdir(CROSSOVER_APP)
+def resolve_crossover_app(crossover_path: str = "") -> str:
+    p = os.path.expanduser((crossover_path or "").strip()).rstrip("/")
+    return p or CROSSOVER_APP
+
+
+def inspect_crossover(crossover_path: str = "") -> dict[str, Any]:
+    app_path = resolve_crossover_app(crossover_path)
+    bin_dir = os.path.join(app_path, "Contents/SharedSupport/CrossOver/bin")
+    wine_bin = os.path.join(bin_dir, "wine")
+    cxbottle_bin = os.path.join(bin_dir, "cxbottle")
+    installed = os.path.isdir(app_path) and os.path.isfile(wine_bin)
     version = ""
     if installed:
-        plist = os.path.join(CROSSOVER_APP, "Contents/Info.plist")
+        plist = os.path.join(app_path, "Contents/Info.plist")
         try:
             version = subprocess.check_output(
                 ["/usr/bin/defaults", "read", plist, "CFBundleShortVersionString"],
@@ -1311,11 +1321,125 @@ def inspect_crossover() -> dict[str, Any]:
                 bottles.append(name)
     return {
         "installed": installed,
+        "app_path": app_path,
         "version": version,
-        "wine_bin": os.path.join(CROSSOVER_BIN_DIR, "wine"),
-        "cxbottle_bin": os.path.join(CROSSOVER_BIN_DIR, "cxbottle"),
+        "wine_bin": wine_bin,
+        "cxbottle_bin": cxbottle_bin,
         "bottles": bottles,
         "default_bottle": DEFAULT_BOTTLE_NAME,
+    }
+
+
+def _wine_bin_from_candidate(cand: str) -> tuple[str, str, str]:
+    """Resolve an .app bundle, directory, or executable to (wine_bin, wine_lib_dir, display_path)."""
+    p = os.path.expanduser((cand or "").strip()).rstrip("/")
+    if not p:
+        return "", "", ""
+    if os.path.isfile(p) and os.access(p, os.X_OK):
+        parent_bin = os.path.dirname(p)
+        lib_dir = os.path.normpath(os.path.join(parent_bin, "..", "lib"))
+        return p, lib_dir, p
+    if os.path.isdir(p):
+        rel_bins = [
+            "Contents/SharedSupport/wine/bin/wine",
+            "Contents/SharedSupport/wine/bin/wine64",
+            "Contents/Resources/wine/bin/wine",
+            "Contents/Resources/wine/bin/wine64",
+            "bin/wine",
+            "bin/wine64",
+            "wine/bin/wine",
+            "wine/bin/wine64",
+        ]
+        for rb in rel_bins:
+            full = os.path.join(p, rb)
+            if os.path.isfile(full) and os.access(full, os.X_OK):
+                lib_dir = os.path.normpath(os.path.join(os.path.dirname(full), "..", "lib"))
+                return full, lib_dir, p
+    return "", "", ""
+
+
+def _detect_d3dmetal(wine_lib_dir: str) -> tuple[bool, str, str]:
+    """
+    Detect Apple's official free Game Porting Toolkit (D3DMetal.framework).
+    Returns (found, external_lib_dir, wine_dll_dir).
+    """
+    candidates: list[tuple[str, str]] = []
+    if wine_lib_dir:
+        candidates.append((os.path.join(wine_lib_dir, "external"), os.path.join(wine_lib_dir, "wine/x86_64-windows")))
+    candidates.extend([
+        (os.path.join(GPTK_DEFAULT_DIR, "lib/external"), os.path.join(GPTK_DEFAULT_DIR, "lib/wine/x86_64-windows")),
+        (os.path.join(GPTK_DEFAULT_DIR, "external"), os.path.join(GPTK_DEFAULT_DIR, "wine/x86_64-windows")),
+    ])
+    for ext_dir, dll_dir in candidates:
+        fw = os.path.join(ext_dir, "D3DMetal.framework")
+        if os.path.isdir(fw):
+            return True, ext_dir, dll_dir if os.path.isdir(dll_dir) else ""
+    return False, "", ""
+
+
+def inspect_wine(wine_path: str = "", bottle_name: str = DEFAULT_BOTTLE_NAME) -> dict[str, Any]:
+    candidates: list[str] = []
+    if (wine_path or "").strip():
+        candidates.append(wine_path.strip())
+    else:
+        candidates.extend([
+            "/Applications/Wine Crossover.app",
+            "/Applications/Wine Staging.app",
+            "/Applications/Wine Stable.app",
+            shutil.which("wine64") or "",
+            shutil.which("wine") or "",
+            "/opt/homebrew/bin/wine64",
+            "/opt/homebrew/bin/wine",
+            "/usr/local/bin/wine64",
+            "/usr/local/bin/wine",
+        ])
+
+    wine_bin = ""
+    wine_lib = ""
+    resolved_path = os.path.expanduser((wine_path or "").strip())
+    for c in candidates:
+        wb, wl, dp = _wine_bin_from_candidate(c)
+        if wb:
+            wine_bin, wine_lib, resolved_path = wb, wl, dp
+            break
+
+    version = ""
+    if resolved_path.endswith(".app"):
+        plist = os.path.join(resolved_path, "Contents/Info.plist")
+        if os.path.isfile(plist):
+            try:
+                version = subprocess.check_output(
+                    ["/usr/bin/defaults", "read", plist, "CFBundleShortVersionString"],
+                    stdin=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                ).decode("utf-8", errors="ignore").strip()
+            except Exception:
+                pass
+    if wine_bin and not version:
+        try:
+            version = subprocess.check_output(
+                [wine_bin, "--version"],
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+            ).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            pass
+
+    d3d_ok, d3d_ext, d3d_dll = _detect_d3dmetal(wine_lib)
+    prefix_dir = os.path.join(WINE_PREFIXES_DIR, bottle_name or DEFAULT_BOTTLE_NAME)
+
+    return {
+        "installed": bool(wine_bin),
+        "wine_bin": wine_bin,
+        "wine_lib": wine_lib,
+        "wine_path": resolved_path,
+        "version": version,
+        "d3dmetal_installed": d3d_ok,
+        "d3dmetal_ext_dir": d3d_ext,
+        "d3dmetal_dll_dir": d3d_dll,
+        "prefix_dir": prefix_dir,
     }
 
 
@@ -1365,10 +1489,9 @@ def _update_cxbottle_env(bottle_name: str, env_map: dict[str, str]) -> None:
     os.replace(tmp, conf_path)
 
 
-def _set_retina_mode(bottle_name: str, enabled: bool) -> None:
+def _set_retina_mode(wine_bin: str, bottle_name: str, enabled: bool) -> None:
     """Keep RetinaMode=N by default so macOS doesn't render at 4x HiDPI pixel cost."""
-    wine_bin = os.path.join(CROSSOVER_BIN_DIR, "wine")
-    if not os.path.isfile(wine_bin):
+    if not wine_bin or not os.path.isfile(wine_bin):
         return
     val = "Y" if enabled else "N"
     try:
@@ -1385,6 +1508,54 @@ def _set_retina_mode(bottle_name: str, enabled: bool) -> None:
         )
     except Exception:
         pass
+
+
+def ensure_wine_prefix(
+    wine_bin: str,
+    prefix_dir: str,
+    high_res: bool,
+    base_env: dict[str, str],
+    emitter: Optional[EventEmitter] = None,
+) -> None:
+    os.makedirs(prefix_dir, exist_ok=True)
+    created = not os.path.isfile(os.path.join(prefix_dir, "system.reg"))
+    env = base_env.copy()
+    env["WINEPREFIX"] = prefix_dir
+    env["WINEARCH"] = "win64"
+    env.setdefault("WINEDLLOVERRIDES", "mscoree,mshtml=")
+    if created:
+        if emitter:
+            emitter.log("INFO", f"首次初始化免费 Wine 独立容器：{prefix_dir}（win64）…")
+        proc = subprocess.run(
+            [wine_bin, "wineboot", "--init"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            msg = proc.stdout.decode("utf-8", errors="replace").strip()[-300:]
+            raise LauncherError(f"初始化 Wine 容器失败（exit={proc.returncode}）：{msg}")
+        if emitter:
+            emitter.log("OK", "Wine 独立容器初始化完成")
+
+    val = "Y" if high_res else "N"
+    if created or not high_res:
+        try:
+            subprocess.run(
+                [
+                    wine_bin, "reg", "add", r"HKCU\Software\Wine\Mac Driver",
+                    "/v", "RetinaMode", "/t", "REG_SZ", "/d", val, "/f",
+                ],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+            )
+        except Exception:
+            pass
 
 
 def build_perf_env_map(
@@ -1416,11 +1587,14 @@ def ensure_crossover_bottle(
     avx: bool,
     metal_hud: bool,
     high_res: bool,
+    crossover_path: str = "",
     emitter: Optional[EventEmitter] = None,
-) -> None:
-    cx = inspect_crossover()
+) -> dict[str, Any]:
+    cx = inspect_crossover(crossover_path)
     if not cx["installed"]:
-        raise LauncherError("未在 /Applications/CrossOver.app 检测到 CrossOver，请先安装 CrossOver。")
+        raise LauncherError(
+            f"未在 {cx['app_path']} 检测到 CrossOver。请确认 CrossOver 路径，或在右侧切换「Wine + D3DMetal (免费)」备选方案。"
+        )
     bottle_dir = os.path.join(CROSSOVER_BOTTLES_DIR, bottle_name)
     created = False
     if not os.path.isfile(os.path.join(bottle_dir, "cxbottle.conf")):
@@ -1451,7 +1625,8 @@ def ensure_crossover_bottle(
     )
     _update_cxbottle_env(bottle_name, env_map)
     if created or not high_res:
-        _set_retina_mode(bottle_name, enabled=high_res)
+        _set_retina_mode(cx["wine_bin"], bottle_name, enabled=high_res)
+    return cx
 
 
 def list_running_game_pids(exec_name: str = "summer_pc.exe") -> list[int]:
@@ -1483,19 +1658,24 @@ def list_running_game_pids(exec_name: str = "summer_pc.exe") -> list[int]:
     return pids
 
 
-def find_latest_player_log(bottle_name: str) -> str:
-    bottle_dir = os.path.join(CROSSOVER_BOTTLES_DIR, bottle_name)
-    if not os.path.isdir(bottle_dir):
-        return ""
-    pattern = os.path.join(bottle_dir, "drive_c/users/*/AppData/LocalLow/*/*/Player.log")
-    candidates = glob.glob(pattern)
-    if not candidates:
-        pattern2 = os.path.join(bottle_dir, "drive_c/users/*/AppData/LocalLow/**/Player.log")
-        candidates = glob.glob(pattern2, recursive=True)
-    if not candidates:
-        return ""
-    candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    return candidates[0]
+def find_latest_player_log(bottle_name: str, engine: str = "crossover") -> str:
+    roots = (
+        [os.path.join(WINE_PREFIXES_DIR, bottle_name), os.path.join(CROSSOVER_BOTTLES_DIR, bottle_name)]
+        if engine == "wine"
+        else [os.path.join(CROSSOVER_BOTTLES_DIR, bottle_name), os.path.join(WINE_PREFIXES_DIR, bottle_name)]
+    )
+    for bottle_dir in roots:
+        if not os.path.isdir(bottle_dir):
+            continue
+        pattern = os.path.join(bottle_dir, "drive_c/users/*/AppData/LocalLow/*/*/Player.log")
+        candidates = glob.glob(pattern)
+        if not candidates:
+            pattern2 = os.path.join(bottle_dir, "drive_c/users/*/AppData/LocalLow/**/Player.log")
+            candidates = glob.glob(pattern2, recursive=True)
+        if candidates:
+            candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+            return candidates[0]
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -1519,22 +1699,30 @@ def op_status(
     branch_arg: str,
     bottle_arg: str,
     base_url_override: str = "",
+    engine_arg: str = "crossover",
+    crossover_path_arg: str = "",
+    wine_path_arg: str = "",
 ) -> dict[str, Any]:
     cfg = load_dist_config(workspace, base_url_override=base_url_override)
     saved = load_saved_state()
-    cx = inspect_crossover()
+    engine = (engine_arg or saved.get("engine") or "crossover").strip().lower()
+    if engine not in ("crossover", "wine"):
+        engine = "crossover"
+    cx = inspect_crossover(crossover_path_arg or saved.get("crossover_path", ""))
+    bottle_name = (bottle_arg or saved.get("bottle_name") or DEFAULT_BOTTLE_NAME).strip() or DEFAULT_BOTTLE_NAME
+    wn = inspect_wine(wine_path_arg or saved.get("wine_path", ""), bottle_name=bottle_name)
 
     storage_root = (storage_root_arg or saved.get("storage_root") or default_storage_root(workspace)).strip()
     branch_path = normalize_branch_path(branch_arg or saved.get("last_branch") or cfg["default_branch"])
-    bottle_name = (bottle_arg or saved.get("bottle_name") or DEFAULT_BOTTLE_NAME).strip() or DEFAULT_BOTTLE_NAME
     repo_dir = os.path.join(storage_root, branch_dir_name(branch_path))
     local_info = inspect_local_repo(repo_dir, cfg["exec_path"])
     pids = list_running_game_pids(cfg["exec_path"])
-    player_log = find_latest_player_log(bottle_name)
+    player_log = find_latest_player_log(bottle_name, engine=engine)
 
     return {
         "success": True,
         "protocol": "http-dist",
+        "engine": engine,
         "config_path": cfg["config_path"],
         "config_exists": bool(cfg["config_exists"] and cfg["base_url"]),
         "remote_url": cfg["base_url"],
@@ -1545,7 +1733,14 @@ def op_status(
         "svn_bin": "",
         "svn_version": "HTTP-Dist",
         "crossover_installed": cx["installed"],
+        "crossover_path": cx["app_path"],
         "crossover_version": cx["version"],
+        "wine_installed": wn["installed"],
+        "wine_path": wn["wine_path"],
+        "wine_bin": wn["wine_bin"],
+        "wine_version": wn["version"],
+        "d3dmetal_installed": wn["d3dmetal_installed"],
+        "d3dmetal_path": wn["d3dmetal_ext_dir"],
         "bottles": cx["bottles"],
         "bottle_name": bottle_name,
         "bottle_exists": bottle_name in cx["bottles"],
@@ -1917,30 +2112,23 @@ def op_launch(
     emitter: EventEmitter,
     max_width: int = 0,
     max_height: int = 0,
+    engine: str = "crossover",
+    crossover_path: str = "",
+    wine_path: str = "",
 ) -> dict[str, Any]:
     cfg = load_dist_config(workspace)
     saved = load_saved_state()
     sroot = (storage_root or saved.get("storage_root") or default_storage_root(workspace)).strip()
     bpath = normalize_branch_path(branch or saved.get("last_branch") or cfg["default_branch"])
     bottle_name = (bottle or saved.get("bottle_name") or DEFAULT_BOTTLE_NAME).strip() or DEFAULT_BOTTLE_NAME
+    eng = (engine or saved.get("engine") or "crossover").strip().lower()
+    if eng not in ("crossover", "wine"):
+        eng = "crossover"
     repo_dir = os.path.join(sroot, branch_dir_name(bpath))
     exec_abs = os.path.join(repo_dir, cfg["exec_path"])
 
     if not os.path.isfile(exec_abs):
         raise LauncherError(f"未找到可执行文件：{exec_abs}，请先点击「拉取打包版」。")
-
-    emitter.emit("state", phase="running")
-    ensure_crossover_bottle(
-        bottle_name=bottle_name,
-        backend=backend,
-        msync=msync,
-        metalfx=metalfx,
-        avx=avx,
-        metal_hud=metal_hud,
-        high_res=high_res,
-        emitter=emitter,
-    )
-    save_state({"storage_root": sroot, "last_branch": bpath, "bottle_name": bottle_name})
 
     unity_args: list[str] = []
     window_presets = {
@@ -1968,26 +2156,85 @@ def op_launch(
     if extra_args.strip():
         unity_args.extend(shlex.split(extra_args.strip()))
 
-    wine_bin = os.path.join(CROSSOVER_BIN_DIR, "wine")
+    emitter.emit("state", phase="running")
     launch_env = os.environ.copy()
     perf_env = build_perf_env_map(
         backend=backend, msync=msync, metalfx=metalfx, avx=avx, metal_hud=metal_hud
     )
     launch_env.update(perf_env)
 
-    cmd = [wine_bin, "--bottle", bottle_name, "--workdir", repo_dir, "--", exec_abs] + unity_args
-    emitter.log(
-        "INFO",
-        f"CrossOver 启动档位：容器={bottle_name} · 后端={perf_env['CX_GRAPHICS_BACKEND'].upper()}"
-        f" · MSync={'开' if msync else '关'} · MetalFX={'开' if (backend == 'd3dmetal' and metalfx) else '关'}"
-        f" · AVX2={'开' if avx else '关'} · Retina={'开' if high_res else '关(1x极速)'}",
-    )
+    log_dir = os.path.join(LAUNCHER_STATE_DIR, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+
+    if eng == "wine":
+        wn = inspect_wine(wine_path, bottle_name=bottle_name)
+        if not wn["installed"]:
+            raise LauncherError(
+                "未检测到开源 Wine 引擎。请点击界面中的「Agent 安装提示词」按指引安装 Wine Crossover + Apple D3DMetal (GPTK)，或手动选择 Wine 路径。"
+            )
+        prefix_dir = wn["prefix_dir"]
+        launch_env["WINEPREFIX"] = prefix_dir
+        launch_env["WINEARCH"] = "win64"
+        if wn["d3dmetal_installed"]:
+            ext_dir = wn["d3dmetal_ext_dir"]
+            prev_dyld = launch_env.get("DYLD_FALLBACK_LIBRARY_PATH", "")
+            launch_env["DYLD_FALLBACK_LIBRARY_PATH"] = f"{ext_dir}:{prev_dyld}" if prev_dyld else ext_dir
+            if wn["d3dmetal_dll_dir"]:
+                prev_dll = launch_env.get("WINEDLLPATH", "")
+                launch_env["WINEDLLPATH"] = f"{wn['d3dmetal_dll_dir']}:{prev_dll}" if prev_dll else wn["d3dmetal_dll_dir"]
+            emitter.log("INFO", f"已加载 Apple D3DMetal (GPTK)：{ext_dir}")
+        else:
+            emitter.log("WARN", "未检测到 D3DMetal.framework，将使用 Wine 默认图形后端（建议按 Agent 提示词补装免费 GPTK 以获得满血帧率）")
+
+        ensure_wine_prefix(wn["wine_bin"], prefix_dir, high_res=high_res, base_env=launch_env, emitter=emitter)
+        save_state({
+            "storage_root": sroot,
+            "last_branch": bpath,
+            "bottle_name": bottle_name,
+            "engine": "wine",
+            "wine_path": wn["wine_path"],
+        })
+        cmd = [wn["wine_bin"], exec_abs] + unity_args
+        wine_log = os.path.join(log_dir, "wine_launch.log")
+        emitter.log(
+            "INFO",
+            f"开源 Wine 启动档位：Wine={wn['wine_path']} · D3DMetal={'已启用' if wn['d3dmetal_installed'] else '未安装'}"
+            f" · MSync={'开' if msync else '关'} · MetalFX={'开' if metalfx else '关'}"
+            f" · AVX2={'开' if avx else '关'} · Retina={'开' if high_res else '关(1x)'}",
+        )
+        summary_msg = f"已通过开源 Wine 启动 {os.path.basename(exec_abs)}（{'D3DMetal' if wn['d3dmetal_installed'] else 'Default'} + {'MSync' if msync else 'Default'}）"
+    else:
+        cx = ensure_crossover_bottle(
+            bottle_name=bottle_name,
+            backend=backend,
+            msync=msync,
+            metalfx=metalfx,
+            avx=avx,
+            metal_hud=metal_hud,
+            high_res=high_res,
+            crossover_path=crossover_path,
+            emitter=emitter,
+        )
+        save_state({
+            "storage_root": sroot,
+            "last_branch": bpath,
+            "bottle_name": bottle_name,
+            "engine": "crossover",
+            "crossover_path": cx["app_path"],
+        })
+        cmd = [cx["wine_bin"], "--bottle", bottle_name, "--workdir", repo_dir, "--", exec_abs] + unity_args
+        wine_log = os.path.join(log_dir, "crossover_launch.log")
+        emitter.log(
+            "INFO",
+            f"CrossOver 启动档位：容器={bottle_name} · 后端={perf_env['CX_GRAPHICS_BACKEND'].upper()}"
+            f" · MSync={'开' if msync else '关'} · MetalFX={'开' if (backend == 'd3dmetal' and metalfx) else '关'}"
+            f" · AVX2={'开' if avx else '关'} · Retina={'开' if high_res else '关(1x极速)'}",
+        )
+        summary_msg = f"已启动 {os.path.basename(exec_abs)}（{perf_env['CX_GRAPHICS_BACKEND'].upper()} + {'MSync' if msync else 'Default'}）"
+
     if unity_args:
         emitter.log("INFO", f"Unity 启动参数：{' '.join(unity_args)}")
 
-    log_dir = os.path.join(LAUNCHER_STATE_DIR, "logs")
-    os.makedirs(log_dir, exist_ok=True)
-    wine_log = os.path.join(log_dir, "crossover_launch.log")
     log_fp = open(wine_log, "wb")
     try:
         proc = subprocess.Popen(
@@ -2014,17 +2261,18 @@ def op_launch(
                         tail = lf.read().strip()[-400:]
                 except OSError:
                     pass
-                raise LauncherError(f"CrossOver 启动失败（exit={rc}）：{tail or '详见 ' + wine_log}")
+                raise LauncherError(f"{'Wine' if eng == 'wine' else 'CrossOver'} 启动失败（exit={rc}）：{tail or '详见 ' + wine_log}")
             break
 
-    emitter.log("OK", f"已通过 CrossOver 拉起 {os.path.basename(exec_abs)}（启动器 PID={proc.pid}，日志：{wine_log}）")
+    emitter.log("OK", f"已拉起 {os.path.basename(exec_abs)}（PID={proc.pid}，日志：{wine_log}）")
     res = {
         "success": True,
         "pid": proc.pid,
+        "engine": eng,
         "bottle": bottle_name,
         "exec_path": exec_abs,
         "wine_log": wine_log,
-        "message": f"已启动 {os.path.basename(exec_abs)}（{perf_env['CX_GRAPHICS_BACKEND'].upper()} + {'MSync' if msync else 'Default'}）",
+        "message": summary_msg,
     }
     emitter.emit("result", **res)
     return res
@@ -2123,8 +2371,8 @@ def op_kill(workspace: str) -> dict[str, Any]:
     return {"success": True, "killed": len(pids), "message": f"已终止 {len(pids)} 个打包版游戏进程"}
 
 
-def op_player_log(bottle: str, tail_lines: int = 120) -> dict[str, Any]:
-    path = find_latest_player_log(bottle or DEFAULT_BOTTLE_NAME)
+def op_player_log(bottle: str, engine: str = "crossover", tail_lines: int = 120) -> dict[str, Any]:
+    path = find_latest_player_log(bottle or DEFAULT_BOTTLE_NAME, engine=engine)
     if not path or not os.path.isfile(path):
         return {"success": True, "path": "", "content": "（容器内暂无 Unity Player.log，请先启动一次游戏）"}
     with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -2150,6 +2398,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_st.add_argument("--storage-root", default="")
     p_st.add_argument("--branch", default="")
     p_st.add_argument("--bottle", default="")
+    p_st.add_argument("--engine", choices=["crossover", "wine"], default="crossover")
+    p_st.add_argument("--crossover-path", default="")
+    p_st.add_argument("--wine-path", default="")
     p_st.add_argument("--json", action="store_true")
 
     p_br = sub.add_parser("branches")
@@ -2171,6 +2422,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ln = sub.add_parser("launch")
     p_ln.add_argument("--storage-root", default="")
     p_ln.add_argument("--branch", default="trunk")
+    p_ln.add_argument("--engine", choices=["crossover", "wine"], default="crossover")
+    p_ln.add_argument("--crossover-path", default="")
+    p_ln.add_argument("--wine-path", default="")
     p_ln.add_argument("--bottle", default=DEFAULT_BOTTLE_NAME)
     p_ln.add_argument("--backend", default="d3dmetal")
     p_ln.add_argument("--msync", action="store_true", default=True)
@@ -2199,6 +2453,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     p_pl = sub.add_parser("player-log")
     p_pl.add_argument("--bottle", default=DEFAULT_BOTTLE_NAME)
+    p_pl.add_argument("--engine", choices=["crossover", "wine"], default="crossover")
     p_pl.add_argument("--tail", type=int, default=120)
     p_pl.add_argument("--json", action="store_true")
 
@@ -2214,7 +2469,13 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         if args.cmd == "status":
-            res = op_status(args.workspace, args.storage_root, args.branch, args.bottle, base_url_override=args.base_url)
+            res = op_status(
+                args.workspace, args.storage_root, args.branch, args.bottle,
+                base_url_override=args.base_url,
+                engine_arg=args.engine,
+                crossover_path_arg=args.crossover_path,
+                wine_path_arg=args.wine_path,
+            )
         elif args.cmd == "branches":
             res = op_branches(args.workspace, base_url_override=args.base_url)
         elif args.cmd == "revisions":
@@ -2230,13 +2491,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 args.backend, args.msync, args.metalfx, args.avx, args.metal_hud,
                 args.high_res, args.unity_gfx, args.window_mode, args.extra_args, emitter,
                 max_width=args.max_width, max_height=args.max_height,
+                engine=args.engine, crossover_path=args.crossover_path, wine_path=args.wine_path,
             )
         elif args.cmd == "kill":
             res = op_kill(args.workspace)
         elif args.cmd == "purge":
             res = op_purge(args.workspace, args.storage_root, args.branch)
         elif args.cmd == "player-log":
-            res = op_player_log(args.bottle, tail_lines=args.tail)
+            res = op_player_log(args.bottle, engine=args.engine, tail_lines=args.tail)
         else:
             raise LauncherError(f"Unknown subcommand: {args.cmd}")
 

@@ -2,7 +2,7 @@
 
 macOS（Apple Silicon / Metal）上的《逍遥游》Unity 全流程原生工作台：集成了 **Metal / 跨平台 6 模块工程适配**、**卡死监控 Watchdog**、**灵枢原生导表与 BinTools 监听**、**原生提交工具**、**TAPD 看板与置顶浮窗**、**原生 QA 御令台（QAGM）**、**原生 PSP 服务器版本工具**与**打包版客户端（QAGM 分发 + CrossOver 跑测）**。
 
-**当前版本**: v2.17.0 · 同事上手看 [ONBOARDING.md](ONBOARDING.md) · [Releases](https://github.com/RyanJC0416/XYY_Mac_Helper/releases) · 详细变更见 [CHANGELOG.md](CHANGELOG.md)
+**当前版本**: v2.17.1 · 同事上手看 [ONBOARDING.md](ONBOARDING.md) · [Releases](https://github.com/RyanJC0416/XYY_Mac_Helper/releases) · 详细变更见 [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
@@ -48,7 +48,10 @@ macOS（Apple Silicon / Metal）上的《逍遥游》Unity 全流程原生工作
 
 - **原生 QAGM HTTP 分发客户端（`Resources/launcher/xyy_launcher.py` / `Sources/LauncherClient.swift` / `LauncherView.swift`）**：运行时动态读取工作区 `client/dev/tools/qagm/Build/launcher.conf`（零硬编码地址或凭据），完整对接 QAGM 分发服务（`branches.json` / `latest.json` / `versions.json` / `manifest.tsv` / `diff-r*.tsv`），无需 `svn`，且无 `.svn` 双倍空间占用。
 - **智能合并 Range 流式直写**：按 256 KB 间隙自动合并同一 `.pack` 内有效文件区间，6 路 `HTTP/1.1 Keep-Alive` 并发直写落盘并逐文件 SHA-256 原子校验，自动跳过历史包碎片死字节（20 GB 级客户端无需囤积临时包，中断后自动校验复用续传）；支持 SHA-256 校验 + HTTP Range 单文件精确修复与「清空释放空间」（默认存放在本机非 iCloud 路径 `~/Games/XYY_Client_Builds`）。
-- **CrossOver Apple Silicon 高性能一键跑测**：自动初始化独立 `win11_64` 容器 `XYY_Client`，默认启用 `D3DMetal` + `MetalFX` + `MSync` + `Rosetta AVX2` + `RetinaMode=N` 与标准 16:9 分辨率（带屏幕可用区等比防压扁保护与 1.5 秒启动闪退回显），支持容器内 `Player.log` 直查与强杀。
+- **双引擎跑测（CrossOver 推荐 + 免费开源 Wine & Apple D3DMetal 备选）**：
+  - 支持在界面切换 **CrossOver** / **Wine + D3DMetal** 引擎并分别自定义 `.app` 或可执行文件路径；
+  - CrossOver 模式自动初始化独立 `win11_64` 容器 `XYY_Client`；未安装 CrossOver 时提供一键切换免费开源 `Wine + Apple D3DMetal (GPTK)` 备选入口与 **Agent 一键安装提示词弹窗**（支持一键复制给本机 AI Agent 自动安装与复检），自动管理独立 Wine Prefix 并探测 `D3DMetal.framework`；
+  - 双引擎均默认锁定 `D3DMetal` + `MetalFX` + `MSync` + `Rosetta AVX2` + `RetinaMode=N` 与标准 16:9 适配（带屏幕可用区等比防压扁保护、1.5 秒启动闪退回显、容器内 `Player.log` 直查与强杀）。
 
 ### 8. Mac 适配（`⌘8`）
 
@@ -133,6 +136,7 @@ bash kill-unity.sh --no-snapshot
 
 | 版本 | 要点 |
 |---|---|
+| **v2.17.1** | 打包版客户端新增 **免费开源 Wine + Apple D3DMetal (GPTK)** 备选运行引擎、支持 **CrossOver / Wine 自定义路径选择**，并在未安装 CrossOver 或缺失 Wine/D3DMetal 时内置 **Agent 一键安装提示词弹窗**（可一键复制给本机 Agent 自动部署并复检） |
 | **v2.17.0** | 新增原生 **打包版客户端（`⌘7`）**：对接 QAGM HTTP 分发协议（6 路 Keep-Alive 合并 Range 直写，跳过历史包碎片冗余，支持差分更新、校验 Range 修复与清空释放空间）+ CrossOver Apple Silicon 高性能一键拉起（D3DMetal + MetalFX + MSync + AVX2）+ 修复侧栏切换按钮双框样式 |
 | **v2.16.1** | **PSP 锁服完整修复**（对齐 `{p4user}_{hostname}@{ip}`、15 秒静默心跳续锁、断开自动释放与占用者直显）+ **修复打包签名静默失败**（`/tmp` 清理扩展属性后正式签名绑定 `Info.plist` 与 `BundleIdentifier`，解决 macOS Sequoia 本地网络权限无法生效问题） |
 | **v2.16.0** | 原生 **PSP 服务器版本工具**（OpenSSH 复用锁服、MD5 增量上传、原生地形合并、版本更新与角色存档）+ 提交工具冲突二次勾选 Force Get（支持不备份直覆）+ 全应用 Apple macOS HIG 悬浮反馈体系 + 关联 TAPD 改为直接替换描述 |
