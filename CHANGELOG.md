@@ -1,5 +1,11 @@
 # XYY_Mac_Helper Changelog
 
+## v2.17.2 - 2026-12-07 - 同步上游 Unity MCP 迭代与精简 macOS 补丁
+
+- **同步 `unity_mcp_macos.json` 适配上游重构（`Resources/patches/unity_mcp_macos.json` / `Sources/FilePatcher.swift`）**：
+  - 上游已正式合入 Antigravity 部署与 UI 支持，并将 MCP 服务启停及 `.NET` 校验逻辑拆分至 `UserPackages/com.tz.unity-mcp/Editor/Core/McpServerLifecycle.cs`。
+  - 移除已不再需要的 `McpCodeBuddyDeployment.cs` 与 `McpIntegrationWindow.cs` 补丁，精简为仅针对 `McpServerLifecycle.cs` 的 5 条纯 macOS 规则（非 Windows 强制 DLL 模式、`ResolveDotnetExecutable()` 自动定位 `dotnet`、注入 `DOTNET_ROLL_FORWARD=Major`、放宽支持 `.NET 8+`），彻底消除与上游 MCP 界面迭代的冲突。
+
 ## v2.17.1 - 2026-12-07 - 打包版双引擎支持（免费开源 Wine + Apple D3DMetal 备选与自定义路径）
 
 - **免费开源 Wine + Apple D3DMetal (GPTK) 备选引擎（`Resources/launcher/xyy_launcher.py` / `Sources/LauncherClient.swift` / `Sources/Views/LauncherView.swift`）**：

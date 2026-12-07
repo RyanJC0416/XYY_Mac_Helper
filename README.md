@@ -2,7 +2,7 @@
 
 macOS（Apple Silicon / Metal）上的《逍遥游》Unity 全流程原生工作台：集成了 **Metal / 跨平台 6 模块工程适配**、**卡死监控 Watchdog**、**灵枢原生导表与 BinTools 监听**、**原生提交工具**、**TAPD 看板与置顶浮窗**、**原生 QA 御令台（QAGM）**、**原生 PSP 服务器版本工具**与**打包版客户端（QAGM 分发 + CrossOver 跑测）**。
 
-**当前版本**: v2.17.1 · 同事上手看 [ONBOARDING.md](ONBOARDING.md) · [Releases](https://github.com/RyanJC0416/XYY_Mac_Helper/releases) · 详细变更见 [CHANGELOG.md](CHANGELOG.md)
+**当前版本**: v2.17.2 · 同事上手看 [ONBOARDING.md](ONBOARDING.md) · [Releases](https://github.com/RyanJC0416/XYY_Mac_Helper/releases) · 详细变更见 [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
@@ -64,7 +64,7 @@ macOS（Apple Silicon / Metal）上的《逍遥游》Unity 全流程原生工作
 | **BinTools 导表工具** | 5 个文件（7 处规则）：`osx-arm64` 原生编译、屏蔽 `.bat`、Watch 模式全量复检防幽灵报错 |
 | **编辑器与 P4 工具链** | 4 个文件（9 处规则）：`CmdUtils` / `PerforceUtils` macOS 适配、`data_union` 与 Cutscene 视频跨平台兼容 |
 | **Wwise 音频系统** | 3 个文件（4 处规则）：Mac SoundBank 路径回退至 `Windows` 资源目录与平台分支兼容 |
-| **Unity MCP 集成** | 2 个文件（9 处规则）：原生拉起 `McpServer.dll`（含 `DOTNET_ROLL_FORWARD=Major`）与 Antigravity 一键部署 |
+| **Unity MCP 集成** | 1 个文件（5 处规则，`McpServerLifecycle.cs`）：macOS 默认走 DLL、自动定位 `dotnet` 并注入 `DOTNET_ROLL_FORWARD=Major`（Antigravity 部署已由上游原生支持） |
 
 ### 9. 设置与自动更新（`⌘,`）
 
@@ -136,6 +136,7 @@ bash kill-unity.sh --no-snapshot
 
 | 版本 | 要点 |
 |---|---|
+| **v2.17.2** | 同步上游 Unity MCP 迭代（`CL #243650` 已官方合入 Antigravity 部署并拆分 `McpServerLifecycle.cs`）：精简 `unity_mcp_macos.json` 为仅补丁 `McpServerLifecycle.cs` 1 个文件 / 5 条纯 macOS 规则，彻底避免与上游 UI 文件冲突 |
 | **v2.17.1** | 打包版客户端新增 **免费开源 Wine + Apple D3DMetal (GPTK)** 备选运行引擎、支持 **CrossOver / Wine 自定义路径选择**，并在未安装 CrossOver 或缺失 Wine/D3DMetal 时内置 **Agent 一键安装提示词弹窗**（可一键复制给本机 Agent 自动部署并复检） |
 | **v2.17.0** | 新增原生 **打包版客户端（`⌘7`）**：对接 QAGM HTTP 分发协议（6 路 Keep-Alive 合并 Range 直写，跳过历史包碎片冗余，支持差分更新、校验 Range 修复与清空释放空间）+ CrossOver Apple Silicon 高性能一键拉起（D3DMetal + MetalFX + MSync + AVX2）+ 修复侧栏切换按钮双框样式 |
 | **v2.16.1** | **PSP 锁服完整修复**（对齐 `{p4user}_{hostname}@{ip}`、15 秒静默心跳续锁、断开自动释放与占用者直显）+ **修复打包签名静默失败**（`/tmp` 清理扩展属性后正式签名绑定 `Info.plist` 与 `BundleIdentifier`，解决 macOS Sequoia 本地网络权限无法生效问题） |
