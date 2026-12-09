@@ -1307,6 +1307,8 @@ def op_upload(
         emitter.log("INFO", "正在扫描本地 ResPathCfg.xml 资源目录…")
         local_map = scan_local_resources(res_paths)
         emitter.log("INFO", f"本地共扫描到 {len(local_map)} 个待同步资源文件")
+        if any("svrbin" in e["types"] for e in res_paths) and not any(k.endswith(".svrbin") for k in local_map):
+            emitter.log("WARN", "本地 output/server/server_bin/ 中未找到 .svrbin 文件！服务器配表将沿用旧版本，建议先在「⌘2 导表工具」运行一次导表")
 
         remote_hashes: Optional[dict[str, tuple[str, str]]] = None
         if not force_all and "hash-res" in commands:

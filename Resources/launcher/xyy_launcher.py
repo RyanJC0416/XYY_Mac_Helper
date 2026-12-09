@@ -42,6 +42,13 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import mac_lan_dist
+import mac_local_build
+
 
 APP_SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/XYY_Mac_Helper")
 LAUNCHER_STATE_DIR = os.path.join(APP_SUPPORT_DIR, "launcher")
@@ -2498,6 +2505,113 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_pl.add_argument("--tail", type=int, default=120)
     p_pl.add_argument("--json", action="store_true")
 
+    # Mac-native .app LAN distribution subcommands (work with --workspace "")
+    p_mst = sub.add_parser("mac-status")
+    p_mst.add_argument("--install-dir", default="")
+    p_mst.add_argument("--app-name", default="")
+    p_mst.add_argument("--json", action="store_true")
+
+    p_min = sub.add_parser("mac-inspect")
+    p_min.add_argument("--url", required=True)
+    p_min.add_argument("--json", action="store_true")
+
+    p_mpl = sub.add_parser("mac-pull")
+    p_mpl.add_argument("--url", required=True)
+    p_mpl.add_argument("--install-dir", default="")
+    p_mpl.add_argument("--force", action="store_true")
+    p_mpl.add_argument("--stream", action="store_true")
+    p_mpl.add_argument("--json", action="store_true")
+
+    p_mil = sub.add_parser("mac-install-local")
+    p_mil.add_argument("--source-app", required=True)
+    p_mil.add_argument("--install-dir", default="")
+    p_mil.add_argument("--cl", default="")
+    p_mil.add_argument("--build-timestamp", default="")
+    p_mil.add_argument("--package-name", default="")
+    p_mil.add_argument("--stream", action="store_true")
+    p_mil.add_argument("--json", action="store_true")
+
+    p_mln = sub.add_parser("mac-launch")
+    p_mln.add_argument("--app-path", default="")
+    p_mln.add_argument("--install-dir", default="")
+    p_mln.add_argument("--extra-args", default="")
+    p_mln.add_argument("--stream", action="store_true")
+    p_mln.add_argument("--json", action="store_true")
+
+    p_mkl = sub.add_parser("mac-kill")
+    p_mkl.add_argument("--app-path", default="")
+    p_mkl.add_argument("--install-dir", default="")
+    p_mkl.add_argument("--json", action="store_true")
+
+    p_mpg = sub.add_parser("mac-purge")
+    p_mpg.add_argument("--app-path", default="")
+    p_mpg.add_argument("--install-dir", default="")
+    p_mpg.add_argument("--json", action="store_true")
+
+    p_mplog = sub.add_parser("mac-player-log")
+    p_mplog.add_argument("--app-path", default="")
+    p_mplog.add_argument("--install-dir", default="")
+    p_mplog.add_argument("--tail", type=int, default=150)
+    p_mplog.add_argument("--json", action="store_true")
+
+    p_mips = sub.add_parser("mac-lan-ips")
+    p_mips.add_argument("--json", action="store_true")
+
+    p_msrv = sub.add_parser("mac-serve")
+    p_msrv.add_argument("--app-path", required=True)
+    p_msrv.add_argument("--port", type=int, default=mac_lan_dist.DEFAULT_PORT)
+    p_msrv.add_argument("--host", default="0.0.0.0")
+    p_msrv.add_argument("--share-dir", default="")
+    p_msrv.add_argument("--force-repack", action="store_true")
+    p_msrv.add_argument("--cl", default="")
+    p_msrv.add_argument("--build-timestamp", default="")
+    p_msrv.add_argument("--package-name", default="")
+    p_msrv.add_argument("--stream", action="store_true")
+    p_msrv.add_argument("--json", action="store_true")
+
+    # Mac-local Unity build & cache subcommands (work with --workspace "")
+    p_mbst = sub.add_parser("mac-build-status")
+    p_mbst.add_argument("--build-workspace", required=True)
+    p_mbst.add_argument("--source-workspace", default="")
+    p_mbst.add_argument("--script-path", default="")
+    p_mbst.add_argument("--share-app-path", default="")
+    p_mbst.add_argument("--tail", type=int, default=60)
+    p_mbst.add_argument("--json", action="store_true")
+
+    p_mbcl = sub.add_parser("mac-build-clean")
+    p_mbcl.add_argument("--build-workspace", required=True)
+    p_mbcl.add_argument("--category", required=True)
+    p_mbcl.add_argument("--keep-latest", type=int, default=None)
+    p_mbcl.add_argument("--targets", default="")
+    p_mbcl.add_argument("--share-app-path", default="")
+    p_mbcl.add_argument("--confirm-library", action="store_true")
+    p_mbcl.add_argument("--json", action="store_true")
+
+    p_mbrn = sub.add_parser("mac-build-run")
+    p_mbrn.add_argument("--build-workspace", required=True)
+    p_mbrn.add_argument("--source-workspace", default="")
+    p_mbrn.add_argument("--script-path", default="")
+    p_mbrn.add_argument("--mode", choices=["incremental", "full"], default="incremental")
+    p_mbrn.add_argument("--thermal", default="silent")
+    p_mbrn.add_argument("--cl", default="")
+    p_mbrn.add_argument("--build-timestamp", default="")
+    p_mbrn.add_argument("--tag", default="")
+    p_mbrn.add_argument("--extra-args", default="")
+    p_mbrn.add_argument("--stream", action="store_true")
+    p_mbrn.add_argument("--json", action="store_true")
+
+    p_mbth = sub.add_parser("mac-build-thermal")
+    p_mbth.add_argument("--build-workspace", required=True)
+    p_mbth.add_argument("--pid", type=int, default=0)
+    p_mbth.add_argument("--thermal", required=True)
+    p_mbth.add_argument("--json", action="store_true")
+
+    p_mbsp = sub.add_parser("mac-build-stop")
+    p_mbsp.add_argument("--build-workspace", required=True)
+    p_mbsp.add_argument("--pid", type=int, default=0)
+    p_mbsp.add_argument("--force", action="store_true")
+    p_mbsp.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     emitter = EventEmitter(stream=getattr(args, "stream", False))
     cancel_evt = threading.Event()
@@ -2541,6 +2655,109 @@ def main(argv: Optional[list[str]] = None) -> int:
             res = op_purge(args.workspace, args.storage_root, args.branch)
         elif args.cmd == "player-log":
             res = op_player_log(args.bottle, engine=args.engine, tail_lines=args.tail)
+        elif args.cmd == "mac-status":
+            res = mac_lan_dist.op_mac_status(install_dir=args.install_dir, app_name=args.app_name)
+        elif args.cmd == "mac-inspect":
+            res = mac_lan_dist.op_mac_inspect(url=args.url, cancel_evt=cancel_evt)
+        elif args.cmd == "mac-pull":
+            res = mac_lan_dist.op_mac_pull(
+                url=args.url,
+                install_dir=args.install_dir,
+                force=args.force,
+                emitter=emitter,
+                cancel_evt=cancel_evt,
+            )
+        elif args.cmd == "mac-install-local":
+            res = mac_lan_dist.op_mac_install_local(
+                source_app=args.source_app,
+                install_dir=args.install_dir,
+                cl=args.cl,
+                build_timestamp=args.build_timestamp,
+                package_name=args.package_name,
+                emitter=emitter,
+                cancel_evt=cancel_evt,
+            )
+        elif args.cmd == "mac-launch":
+            res = mac_lan_dist.op_mac_launch(
+                app_path=args.app_path,
+                install_dir=args.install_dir,
+                extra_args=args.extra_args,
+                emitter=emitter,
+            )
+        elif args.cmd == "mac-kill":
+            res = mac_lan_dist.op_mac_kill(app_path=args.app_path, install_dir=args.install_dir)
+        elif args.cmd == "mac-purge":
+            res = mac_lan_dist.op_mac_purge(app_path=args.app_path, install_dir=args.install_dir)
+        elif args.cmd == "mac-player-log":
+            res = mac_lan_dist.op_mac_player_log(
+                install_dir=args.install_dir,
+                app_path=args.app_path,
+                tail_lines=args.tail,
+            )
+        elif args.cmd == "mac-lan-ips":
+            res = mac_lan_dist.detect_lan_ips()
+        elif args.cmd == "mac-serve":
+            res = mac_lan_dist.op_mac_serve(
+                app_path=args.app_path,
+                port=args.port,
+                host=args.host,
+                share_dir=args.share_dir,
+                force_repack=args.force_repack,
+                cl=args.cl,
+                build_timestamp=args.build_timestamp,
+                package_name=args.package_name,
+                emitter=emitter,
+                cancel_evt=cancel_evt,
+            )
+        elif args.cmd == "mac-build-status":
+            res = mac_local_build.op_mac_build_status(
+                build_workspace=args.build_workspace,
+                source_workspace=args.source_workspace,
+                script_path=args.script_path,
+                share_app_path=args.share_app_path,
+                tail_lines=args.tail,
+            )
+        elif args.cmd == "mac-build-clean":
+            targets_list = None
+            if args.targets.strip():
+                parsed_t = json.loads(args.targets)
+                if not isinstance(parsed_t, list):
+                    raise LauncherError("--targets 必须为 JSON 字符串数组")
+                targets_list = [str(x) for x in parsed_t]
+            res = mac_local_build.op_mac_build_clean(
+                build_workspace=args.build_workspace,
+                category=args.category,
+                keep_latest=args.keep_latest,
+                targets=targets_list,
+                share_app_path=args.share_app_path,
+                confirm_library=args.confirm_library,
+            )
+        elif args.cmd == "mac-build-run":
+            res = mac_local_build.op_mac_build_run(
+                build_workspace=args.build_workspace,
+                source_workspace=args.source_workspace,
+                script_path=args.script_path,
+                mode=args.mode,
+                thermal=args.thermal,
+                cl=args.cl,
+                build_timestamp=args.build_timestamp,
+                tag=args.tag,
+                extra_args=args.extra_args,
+                emitter=emitter,
+                cancel_evt=cancel_evt,
+            )
+        elif args.cmd == "mac-build-thermal":
+            res = mac_local_build.op_mac_build_thermal(
+                build_workspace=args.build_workspace,
+                thermal=args.thermal,
+                pid=args.pid,
+            )
+        elif args.cmd == "mac-build-stop":
+            res = mac_local_build.op_mac_build_stop(
+                build_workspace=args.build_workspace,
+                pid=args.pid,
+                force=args.force,
+            )
         else:
             raise LauncherError(f"Unknown subcommand: {args.cmd}")
 
@@ -2548,7 +2765,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0 if res.get("success", True) else 1
         sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=None if getattr(args, "json", False) else 2) + "\n")
         return 0 if res.get("success", True) else 1
-    except CancelledError:
+    except (CancelledError, mac_lan_dist.MacLanCancelledError):
         err_obj = {"success": False, "error": "已中止（已落盘的文件保留，下次拉取将自动校验复用续传）", "message": "已中止"}
         if getattr(args, "stream", False):
             emitter.log("WARN", err_obj["error"])

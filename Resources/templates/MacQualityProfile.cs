@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
+using EcoEngine.Rendering;
 using EcoEngine.Rendering.Universal;
 
 namespace Performance.MacGPU
@@ -41,7 +42,8 @@ namespace Performance.MacGPU
         private static readonly HashSet<int> s_camerasDone = new HashSet<int>();
 
         private static bool s_initialized;
-        private static float s_lastMaintain = -999f;
+        private static int s_appliedUrpAssetId;
+        private static int s_droppedUrpAssetId;
 
         public static IReadOnlyList<string> Report => s_report;
         public static IReadOnlyList<string> Dropped => s_dropped;
@@ -59,9 +61,8 @@ namespace Performance.MacGPU
             if (!s_initialized)
                 BuildTable(cfg);
 
-            ApplyCeilings(cfg);
-            ApplyUrpAsset(cfg);
-            ApplyFramePacing(cfg);
+            EnsureDroppedForCurrentAsset(cfg);
+            EnsureInitialProfileApplied(cfg);
             ApplyCameraSettings(cfg);
         }
 
@@ -80,8 +81,7 @@ namespace Performance.MacGPU
         }
 
         /// <summary>
-        /// 帧内轻量维护：玩家设置 / 热更脚本可能把档位改回去，发现漂移才重写，
-        /// 避免每帧触发 ApplyQualityLevel 内部的 Create()（会重建 RT）。
+        /// 帧内轻量维护：仅兜底动态创建的相机设置，不再每 2s 覆盖 F2 画质档位。
         /// </summary>
         public static void Maintain(MacGPUConfig cfg, float now)
         {
@@ -89,14 +89,142 @@ namespace Performance.MacGPU
                 return;
             if (!AllowSerializedMutation(cfg))
                 return;
+
+            EnsureDroppedForCurrentAsset(cfg);
+            EnsureInitialProfileApplied(cfg);
             // 相机是运行时建的，必须每帧兜（写同一个值和"已相同"判断都是无开销的）
             ApplyCameraSettings(cfg);
+        }
 
-            if (now - s_lastMaintain < 2f)
+        private static bool HasSavedF2Prefs()
+        {
+            return !string.IsNullOrEmpty(PlayerPrefs.GetString(GraphicsSettingsController.CustomGraphicsSettingsKey, string.Empty));
+        }
+
+        private static void EnsureDroppedForCurrentAsset(MacGPUConfig cfg)
+        {
+            var asset = UniversalRenderPipeline.asset;
+            if (asset == null)
                 return;
-            s_lastMaintain = now;
+            int id = asset.GetInstanceID();
+            if (id == s_droppedUrpAssetId)
+                return;
+            s_droppedUrpAssetId = id;
+            DropFeature("GPU Particle", cfg);
+            DropFeature("ParticleCloud", cfg);
+        }
+
+        private static void EnsureInitialProfileApplied(MacGPUConfig cfg)
+        {
+            var asset = UniversalRenderPipeline.asset;
+            if (asset == null || RenderPipelineManager.currentPipeline == null)
+                return;
+
+            int id = asset.GetInstanceID();
+            if (id == s_appliedUrpAssetId)
+                return;
+            s_appliedUrpAssetId = id;
+
+            if (HasSavedF2Prefs())
+            {
+                SanitizeUnsupportedPipelineSettings(GraphicsSettingsController.Ins);
+                if (cfg.verboseLog)
+                    Log("检测到已有 F2 画质存档，跳过 Mac 初始画质覆盖");
+                return;
+            }
 
             ApplyCeilings(cfg);
+            ApplyUrpAsset(cfg);
+            ApplyFramePacing(cfg);
+            SyncInitialProfileToController(cfg);
+        }
+
+        private static void SyncInitialProfileToController(MacGPUConfig cfg)
+        {
+            var ctrl = GraphicsSettingsController.Ins;
+            if (ctrl == null || cfg == null)
+                return;
+
+            try
+            {
+                ctrl.SetValue(QualityId.RenderScaleAuto, 0f, out _);
+                ctrl.SetValue(QualityId.RenderScale, Mathf.Clamp(cfg.renderScale, 0.5f, 1f), out _);
+                ctrl.SetValue(QualityId.Gi, Mathf.Clamp(cfg.maxGIQuality, 0, 3), out _);
+                int refl = Mathf.Clamp(cfg.maxReflectionQuality, 0, 3);
+                ctrl.SetValue(QualityId.Ssr, refl, out _);
+                ctrl.SetValue(QualityId.Sspr, refl, out _);
+                ctrl.SetValue(QualityId.Cloud, Mathf.Clamp(cfg.maxCloudQuality, 0, 3), out _);
+                ctrl.SetValue(QualityId.DepthOfField, Mathf.Clamp(cfg.maxPostProcessingQuality, 0, 4), out _);
+                int shadow = Mathf.Clamp(cfg.maxShadowQuality, 0, 4);
+                ctrl.SetValue(QualityId.PerObjectShadow, shadow, out _);
+                ctrl.SetValue(QualityId.ContactShadow, shadow, out _);
+                ctrl.SetValue(QualityId.MainLightShadow, shadow, out _);
+                ctrl.SetValue(QualityId.PunctualLightShadow, shadow, out _);
+                ctrl.SetValue(QualityId.AmbientOcclusion, Mathf.Clamp(cfg.maxAmbientOcclusionQuality, 0, 3), out _);
+                ctrl.SetValue(QualityId.Fog, Mathf.Clamp(cfg.maxFogQuality, 0, 3), out _);
+                ctrl.SetValue(QualityId.AntiAliasing, Mathf.Clamp(cfg.maxAntiAliasingQuality, 0, 3), out _);
+                ctrl.SetValue(QualityId.VSync, cfg.enableVSync ? 1f : 0f, out _);
+                if (cfg.targetFrameRate == 60)
+                    ctrl.SetValue(QualityId.FrameRate, 1f, out _);
+
+                SanitizeUnsupportedPipelineSettings(ctrl);
+                // FrameRate 写入可能会重置 vSyncCount；按 Mac 帧率策略恢复一次
+                ApplyFramePacing(cfg);
+            }
+            catch (Exception e)
+            {
+                LogOnce($"同步初始 Mac 画质到 F2 控制器失败：{e.Message}");
+            }
+        }
+
+        private static void SanitizeUnsupportedPipelineSettings(GraphicsSettingsController ctrl)
+        {
+            if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Metal)
+                return;
+
+            var asset = UniversalRenderPipeline.asset;
+            if (asset == null)
+                return;
+
+            try
+            {
+                if (asset.upscalingFilter == UpscalingFilterSelection.DLSS)
+                {
+                    var fallback = FSRUtils.IsSupported()
+                        ? UpscalingFilterSelection.FSR
+                        : UpscalingFilterSelection.Auto;
+                    ctrl?.SetValue(QualityId.Upscaling, (int)fallback, out _);
+                    if (asset.upscalingFilter == UpscalingFilterSelection.DLSS)
+                        asset.upscalingFilter = fallback;
+                }
+
+                var nv = asset.nvidiaSettings;
+                bool nvDirty = false;
+                if (nv.enableNeuralRender)
+                {
+                    ctrl?.SetValue(QualityId.NeuralRender, 0f, out _);
+                    nv.enableNeuralRender = false;
+                    nvDirty = true;
+                }
+                if (nv.reflexMode != NvidiaReflexMode.Off)
+                {
+                    ctrl?.SetValue(QualityId.Reflex, (int)NvidiaReflexMode.Off, out _);
+                    nv.reflexMode = NvidiaReflexMode.Off;
+                    nvDirty = true;
+                }
+                if (nv.frameGenerationMode != NvidiaFrameGenerationMode.Off)
+                {
+                    ctrl?.SetValue(QualityId.FrameGeneration, (int)NvidiaFrameGenerationMode.Off, out _);
+                    nv.frameGenerationMode = NvidiaFrameGenerationMode.Off;
+                    nvDirty = true;
+                }
+                if (nvDirty)
+                    asset.nvidiaSettings = nv;
+            }
+            catch (Exception e)
+            {
+                LogOnce($"清理 macOS 不支持的 NVIDIA 画质项失败：{e.Message}");
+            }
         }
 
         /// <summary>退出 Play 时把抓到的原档位写回去，避免污染编辑器里资产的内存态。</summary>
@@ -114,6 +242,8 @@ namespace Performance.MacGPU
             s_report.Clear();
             s_dropped.Clear();
             s_initialized = false;
+            s_appliedUrpAssetId = 0;
+            s_droppedUrpAssetId = 0;
         }
 
         // ── 建表 ─────────────────────────────────────────────────────────────
@@ -214,13 +344,6 @@ namespace Performance.MacGPU
         {
             try
             {
-                // 引擎统一接口 IGraphicQualitySetting.ApplyQualityLevel(int)，走接口避免反射查方法名
-                if (feature is EcoEngine.Rendering.Universal.IGraphicQualitySetting q)
-                {
-                    q.ApplyQualityLevel(quality);
-                    return true;
-                }
-
                 var method = feature.GetType().GetMethod("ApplyQualityLevel",
                     System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
                 if (method == null)

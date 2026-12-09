@@ -901,6 +901,13 @@ namespace Performance.MacGPU
             if (platform != RuntimePlatform.OSXEditor && platform != RuntimePlatform.OSXPlayer)
                 return;
 
+            if (platform == RuntimePlatform.OSXPlayer)
+            {
+                // 禁止 macOS Development 包在报错时自动弹出内建 Console 面板；完整日志仍写入 Player.log 由 XYY_Mac_Helper 实时读取
+                Debug.developerConsoleEnabled = false;
+                Debug.developerConsoleVisible = false;
+            }
+
             var device = SystemInfo.graphicsDeviceType;
             if (device != GraphicsDeviceType.Metal)
                 return;

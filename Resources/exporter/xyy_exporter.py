@@ -870,13 +870,19 @@ def _unlock_bin_outputs(env: dict[str, str], log: Callable[[str], None]):
             log(f"[chmod] 已解除只读：{bf}")
 
 
-def _clean_stale_bintools_outputs(env: dict[str, str]):
+def _clean_stale_bintools_outputs(env: dict[str, str], server_mode: bool = False):
     design_root = env["design_root"]
-    for d in (
-        os.path.join(design_root, "tools", "Output_BinTools", "server_bin"),
-        os.path.join(design_root, "tools", "Output_BinTools", "client_output", "lua_data", "data", "config_tmp"),
-        os.path.join(design_root, "tools", "Output_BinTools", "client_output", "lua_data", "data", "config"),
-    ):
+    if server_mode:
+        # 仅在服务端模式清理服务端产物，避免普通客户端导表误删 PSP 依赖的 .svrbin
+        dirs = (os.path.join(design_root, "tools", "Output_BinTools", "server_bin"),)
+        ext_targets = ((os.path.join(design_root, "output", "server", "server_bin"), ".svrbin"),)
+    else:
+        dirs = (
+            os.path.join(design_root, "tools", "Output_BinTools", "client_output", "lua_data", "data", "config_tmp"),
+            os.path.join(design_root, "tools", "Output_BinTools", "client_output", "lua_data", "data", "config"),
+        )
+        ext_targets = ((os.path.join(design_root, "output", "public_output", "xml_data"), ".xml"),)
+    for d in dirs:
         if os.path.isdir(d):
             for name in os.listdir(d):
                 p = os.path.join(d, name)
@@ -885,10 +891,7 @@ def _clean_stale_bintools_outputs(env: dict[str, str]):
                         os.remove(p)
                     except OSError:
                         pass
-    for d, ext in (
-        (os.path.join(design_root, "output", "public_output", "xml_data"), ".xml"),
-        (os.path.join(design_root, "output", "server", "server_bin"), ".svrbin"),
-    ):
+    for d, ext in ext_targets:
         if os.path.isdir(d):
             for root, _dirs, files in os.walk(d):
                 for fn in files:
@@ -1020,31 +1023,20 @@ def parse_bintools_lines(raw_lines: list[str]) -> dict:
     }
 
 
-def run_bintools(
+def _exec_single_bincmd(
     env: dict[str, str],
-    server_mode: bool = False,
-    stream: bool = False,
-    log: Callable[[str], None] = lambda _m: None,
+    exe_path: str,
+    server_mode: bool,
+    stream: bool,
+    log: Callable[[str], None],
 ) -> dict:
-    ok, exe_or_err = ensure_bincmd_installed(env, log=log)
-    if not ok:
-        return {
-            "success": False,
-            "returncode": -1,
-            "fatal_errors": [exe_or_err],
-            "check_errors": [],
-            "check_error_details": [],
-            "generated_bytes": snapshot_bin_files(env),
-            "elapsed": 0.0,
-            "output_tail": "",
-        }
-
-    _clean_stale_bintools_outputs(env)
-    _unlock_bin_outputs(env, log)
+    _clean_stale_bintools_outputs(env, server_mode=server_mode)
+    if not server_mode:
+        _unlock_bin_outputs(env, log)
 
     pre_snap = snapshot_bin_files(env)
-    cmd = [exe_or_err] + (["--server"] if server_mode else [])
-    log(f"[...] 执行 macOS 原生 BinCmd ({'server' if server_mode else 'client'} 模式)...")
+    cmd = [exe_path] + (["--server"] if server_mode else [])
+    log(f"[...] 执行 macOS 原生 BinCmd ({'服务端 .svrbin' if server_mode else '客户端 data.bytes'} 模式)...")
 
     t0 = time.time()
     proc = subprocess.Popen(
@@ -1104,8 +1096,18 @@ def run_bintools(
         if not bytes_touched:
             fatal_errors.append("BinCmd 未生成或更新 data.bytes（疑似静默写失败）")
 
-    success = (len(fatal_errors) == 0 and len(check_errors) == 0 and (server_mode or bytes_touched))
-    log(f"[{'OK' if success else 'FAIL'}] BinCmd 完成 ({elapsed}s): fatal={len(fatal_errors)}, check_errors={len(check_errors)}, data.bytes touched={bytes_touched}")
+    svr_cnt = 0
+    if server_mode:
+        svr_dir = os.path.join(env["design_root"], "output", "server", "server_bin")
+        svr_cnt = sum(1 for fn in os.listdir(svr_dir) if fn.endswith(".svrbin")) if os.path.isdir(svr_dir) else 0
+        if not fatal_errors and not check_errors and svr_cnt == 0:
+            fatal_errors.append("BinCmd (--server) 未生成任何 .svrbin 文件")
+
+    success = (len(fatal_errors) == 0 and len(check_errors) == 0 and (svr_cnt > 0 if server_mode else bytes_touched))
+    if server_mode:
+        log(f"[{'OK' if success else 'FAIL'}] BinCmd 服务端完成 ({elapsed}s): 生成 {svr_cnt} 个 .svrbin")
+    else:
+        log(f"[{'OK' if success else 'FAIL'}] BinCmd 客户端完成 ({elapsed}s): fatal={len(fatal_errors)}, check_errors={len(check_errors)}, data.bytes touched={bytes_touched}")
     return {
         "success": success,
         "returncode": rc,
@@ -1114,8 +1116,79 @@ def run_bintools(
         "check_error_details": check_error_details,
         "warnings": warnings,
         "generated_bytes": post_snap,
+        "server_bin_count": svr_cnt,
         "elapsed": elapsed,
-        "output_tail": "\n".join(raw_lines[-80:]),
+        "raw_lines": raw_lines,
+    }
+
+
+def run_bintools(
+    env: dict[str, str],
+    server_mode: bool = False,
+    stream: bool = False,
+    log: Callable[[str], None] = lambda _m: None,
+) -> dict:
+    ok, exe_or_err = ensure_bincmd_installed(env, log=log)
+    if not ok:
+        return {
+            "success": False,
+            "returncode": -1,
+            "fatal_errors": [exe_or_err],
+            "check_errors": [],
+            "check_error_details": [],
+            "generated_bytes": snapshot_bin_files(env),
+            "elapsed": 0.0,
+            "output_tail": "",
+        }
+
+    # 显式 --server 仅跑服务端；默认模式先跑客户端再自动跑服务端，与 Windows BinToolsV2 一致同时产出 data.bytes 和 .svrbin
+    if server_mode:
+        srv = _exec_single_bincmd(env, exe_or_err, server_mode=True, stream=stream, log=log)
+        return {
+            "success": srv["success"],
+            "returncode": srv["returncode"],
+            "fatal_errors": srv["fatal_errors"],
+            "check_errors": srv["check_errors"],
+            "check_error_details": srv["check_error_details"],
+            "warnings": srv["warnings"],
+            "generated_bytes": srv["generated_bytes"],
+            "elapsed": srv["elapsed"],
+            "output_tail": "\n".join(srv["raw_lines"][-80:]),
+        }
+
+    cli = _exec_single_bincmd(env, exe_or_err, server_mode=False, stream=stream, log=log)
+    if not cli["success"]:
+        return {
+            "success": False,
+            "returncode": cli["returncode"],
+            "fatal_errors": cli["fatal_errors"],
+            "check_errors": cli["check_errors"],
+            "check_error_details": cli["check_error_details"],
+            "warnings": cli["warnings"],
+            "generated_bytes": cli["generated_bytes"],
+            "elapsed": cli["elapsed"],
+            "output_tail": "\n".join(cli["raw_lines"][-80:]),
+        }
+
+    srv = _exec_single_bincmd(env, exe_or_err, server_mode=True, stream=stream, log=log)
+    total_elapsed = round(cli["elapsed"] + srv["elapsed"], 2)
+    fatal_errors = cli["fatal_errors"] + [e for e in srv["fatal_errors"] if e not in cli["fatal_errors"]]
+    check_errors = cli["check_errors"] + [e for e in srv["check_errors"] if e not in cli["check_errors"]]
+    check_details = cli["check_error_details"] + [e for e in srv["check_error_details"] if e not in cli["check_error_details"]]
+    warnings = cli["warnings"] + [w for w in srv["warnings"] if w not in cli["warnings"]]
+    combined_lines = cli["raw_lines"] + srv["raw_lines"]
+    success = cli["success"] and srv["success"]
+    log(f"[{'OK' if success else 'FAIL'}] 全量导表完成 ({total_elapsed}s): 客户端 data.bytes 已刷新 + 服务端 {srv['server_bin_count']} 个 .svrbin")
+    return {
+        "success": success,
+        "returncode": 0 if success else (srv["returncode"] or cli["returncode"]),
+        "fatal_errors": fatal_errors,
+        "check_errors": check_errors,
+        "check_error_details": check_details,
+        "warnings": warnings,
+        "generated_bytes": cli["generated_bytes"],
+        "elapsed": total_elapsed,
+        "output_tail": "\n".join(combined_lines[-80:]),
     }
 
 

@@ -1,0 +1,64 @@
+[
+  {
+    "id": "ssr-metal-nan-guard",
+    "relativePath": "UserPackages/com.unity.render-pipelines.universal@14.0.12/Shaders/RendererFeatures/SSR/ScreenSpaceReflections.compute",
+    "rules": [
+      {
+        "find": "    float coefBias = _SsrPBRBias / roughness;\n    Xi.x = lerp(Xi.x, 0.0f, roughness * coefBias);",
+        "replace": "    float safeRoughness = max(roughness, MIN_GGX_ROUGHNESS);\n    float coefBias = _SsrPBRBias / safeRoughness;\n    Xi.x = lerp(Xi.x, 0.0f, safeRoughness * coefBias);"
+      },
+      {
+        "find": "float2 GetSampleInfo(uint2 workCoord, out float3 color, out float weight, out float opacity)\n{\n    float3 positionSrcWS;\n    float3 positionDstWS;\n    float2 hitData = GetWorldSpacePoint(workCoord, positionSrcWS, positionDstWS);\n\n    float3 V = GetWorldSpaceNormalizeViewDir(positionSrcWS);\n    float3 L = normalize(positionDstWS - positionSrcWS);",
+        "replace": "float2 GetSampleInfo(uint2 workCoord, out float3 color, out float weight, out float opacity)\n{\n    color = 0.0f;\n    weight = 0.0f;\n    opacity = 0.0f;\n    float3 positionSrcWS;\n    float3 positionDstWS;\n    float2 hitData = GetWorldSpacePoint(workCoord, positionSrcWS, positionDstWS);\n\n    float3 V = GetWorldSpaceNormalizeViewDir(positionSrcWS);\n    float3 toDst = positionDstWS - positionSrcWS;\n    float toDstLen2 = dot(toDst, toDst);\n    if (toDstLen2 <= 1e-12f)\n        return float2(0.0f, 0.0f);\n    float3 L = toDst * rsqrt(toDstLen2);"
+      },
+      {
+        "find": "    color = GetHitColor(hitData.xy, normalData.perceptualRoughness, opacity, 0);\n\n    return hitData;",
+        "replace": "    color = GetHitColor(hitData.xy, normalData.perceptualRoughness, opacity, 0);\n    uint3 hitColInt = asuint(color);\n    if (Max3(hitColInt.r, hitColInt.g, hitColInt.b) >= 0x7F800000)\n    {\n        color = 0.0f;\n        opacity = 0.0f;\n    }\n\n    return hitData;"
+      },
+      {
+        "find": "            uint2 sampleCoord = uint2(int2(currentCoord) + int2(x, y));\n\n            float3 color;\n            float opacity;\n            float weight;\n            float2 hitData = GetSampleInfo(sampleCoord, color, weight, opacity);\n            if (max(hitData.x, hitData.y) != 0.0f && opacity > 0.0f)",
+        "replace": "            int2 signedSampleCoord = int2(currentCoord) + int2(x, y);\n            if (signedSampleCoord.x < 0 || signedSampleCoord.y < 0)\n                continue;\n            uint2 sampleCoord = uint2(signedSampleCoord);\n\n            float3 color;\n            float opacity;\n            float weight;\n            float2 hitData = GetSampleInfo(sampleCoord, color, weight, opacity);\n            if (max(hitData.x, hitData.y) != 0.0f && opacity > 0.0f && isfinite(weight) && weight > 0.0f)"
+      },
+      {
+        "find": "    float4 original = _SSRAccumTextureRW[workCoord];\n    // 历史与工作图同分辨（CameraRT.SSR 双缓冲），按 workCoord 读。\n    float4 previous = LOAD_TEXTURE2D(_SsrAccumPrev, workCoord);",
+        "replace": "    float4 original = _SSRAccumTextureRW[workCoord];\n    uint3 origInt = asuint(original.rgb);\n    if (Max3(origInt.r, origInt.g, origInt.b) >= 0x7F800000 || !isfinite(original.w))\n        original = 0.0f;\n    // 历史与工作图同分辨（CameraRT.SSR 双缓冲），按 workCoord 读。\n    float4 previous = LOAD_TEXTURE2D(_SsrAccumPrev, workCoord);\n    uint3 prevInt = asuint(previous.rgb);\n    if (Max3(prevInt.r, prevInt.g, prevInt.b) >= 0x7F800000 || !isfinite(previous.w))\n        previous = original;"
+      }
+    ]
+  },
+  {
+    "id": "ssgi-metal-nan-guard",
+    "relativePath": "UserPackages/com.unity.render-pipelines.universal@14.0.12/Shaders/RendererFeatures/SSGI/ScreenSpaceGlobalIllumination.compute",
+    "rules": [
+      {
+        "find": "float3 SampleAndMixTowardSky(float2 pyramidUV, float2 hitNDC, float hitDepth, float3 receiverWS, float3 receiverNormalWS, float3 donorNormalWS, float3 rayMissColor)\n{\n    float3 sampleColor = SampleSceneColorPyramid(pyramidUV, SSGI_MIP_OFFSET) * GetInversePreviousExposureMultiplier();\n    float3 hitWS = ComputeWorldSpacePosition(hitNDC, hitDepth, UNITY_MATRIX_I_VP);\n    float3 toHit = hitWS - receiverWS;\n    float r = length(toHit);\n    float cosRecv = max(dot(toHit / max(r, 1e-4), receiverNormalWS), 0.0);\n    float dn = r / max(_NeighborMixScale, 1e-4);\n    float w = saturate(1.0 - dn) * cosRecv * max(dot(receiverNormalWS, donorNormalWS), 0.0);\n    return lerp(rayMissColor, sampleColor, saturate(w));\n}\n\n// 关邻域/无槽 → false；否则凑 donor/命中后 SampleAndMixTowardSky。\nbool AccumulateNeighborFill(uint2 currentCoord, float3 receiverWS, float3 receiverNormalWS, float3 rayMissColor, out float3 color)\n{\n    if (_NeighborFillEnabled == 0)\n        return false;\n\n    // 跳跃图是工作分辨率的三分之一（与 SSGINeighborFill.compute 的 NEIGHBOR_LOWRES_DIV 一致）。\n    uint packed = _NeighborCand.Load(int3(currentCoord / 3u, 0));\n    if (packed == 0xFFFFFFFFu)\n        return false;\n\n    uint2 donorWork = uint2(packed & 0xFFFFu, packed >> 16u);\n#if defined(HALF_RES)\n    uint2 donorFull = GetLowResCoord(donorWork);\n#else\n    uint2 donorFull = donorWork;\n#endif\n    float donorDepth = LoadCameraDepthAttachment(donorFull);\n    NormalData donorNormalData;\n    DecodeFromNormalBuffer(LOAD_TEXTURE2D_X(_NormalBufferTexture, donorFull), donorNormalData);\n\n    float2 hitNDC = LOAD_TEXTURE2D(_IndirectDiffuseHitPointTexture, donorWork).xy;\n    uint2 hitPix = (uint2)(hitNDC * _ScreenSize.xy);\n    float hitDepth = (hitPix.x == donorFull.x && hitPix.y == donorFull.y) ? donorDepth : LoadCameraDepthAttachment(hitPix);",
+        "replace": "float3 SampleAndMixTowardSky(float2 pyramidUV, float2 hitNDC, float hitDepth, float3 receiverWS, float3 receiverNormalWS, float3 donorNormalWS, float3 rayMissColor)\n{\n    float3 sampleColor = SampleSceneColorPyramid(pyramidUV, SSGI_MIP_OFFSET) * GetInversePreviousExposureMultiplier();\n    uint3 scInt = asuint(sampleColor);\n    if (Max3(scInt.r, scInt.g, scInt.b) >= 0x7F800000)\n        return rayMissColor;\n    sampleColor = min(max(sampleColor, 0.0f), SSGI_CLAMP_VALUE);\n    float3 hitWS = ComputeWorldSpacePosition(hitNDC, hitDepth, UNITY_MATRIX_I_VP);\n    float3 toHit = hitWS - receiverWS;\n    float r = length(toHit);\n    float cosRecv = max(dot(toHit / max(r, 1e-4), receiverNormalWS), 0.0);\n    float dn = r / max(_NeighborMixScale, 1e-4);\n    float w = saturate(1.0 - dn) * cosRecv * max(dot(receiverNormalWS, donorNormalWS), 0.0);\n    return lerp(rayMissColor, sampleColor, saturate(w));\n}\n\n// 关邻域/无槽 → false；否则凑 donor/命中后 SampleAndMixTowardSky。\nbool AccumulateNeighborFill(uint2 currentCoord, float3 receiverWS, float3 receiverNormalWS, float3 rayMissColor, out float3 color)\n{\n    color = 0.0f;\n    if (_NeighborFillEnabled == 0)\n        return false;\n\n    // 跳跃图是工作分辨率的三分之一（与 SSGINeighborFill.compute 的 NEIGHBOR_LOWRES_DIV 一致）。\n    uint packed = _NeighborCand.Load(int3(currentCoord / 3u, 0));\n    if (packed == 0xFFFFFFFFu)\n        return false;\n\n    uint2 donorWork = uint2(packed & 0xFFFFu, packed >> 16u);\n#if defined(HALF_RES)\n    uint2 donorFull = GetLowResCoord(donorWork);\n#else\n    uint2 donorFull = donorWork;\n#endif\n    uint2 maxPixel = uint2(max(int2(_ScreenSize.xy) - 1, int2(0, 0)));\n    donorFull = min(donorFull, maxPixel);\n    float donorDepth = LoadCameraDepthAttachment(donorFull);\n    NormalData donorNormalData;\n    DecodeFromNormalBuffer(LOAD_TEXTURE2D_X(_NormalBufferTexture, donorFull), donorNormalData);\n\n    float2 hitNDC = LOAD_TEXTURE2D(_IndirectDiffuseHitPointTexture, donorWork).xy;\n    uint2 hitPix = min(uint2(max(hitNDC * _ScreenSize.xy, 0.0f)), maxPixel);\n    float hitDepth = (hitPix.x == donorFull.x && hitPix.y == donorFull.y) ? donorDepth : LoadCameraDepthAttachment(hitPix);"
+      },
+      {
+        "find": "    // 最终色再向天光对齐亮度（色度保留）；真命中/直接采样不压暗。\n    if (_SkyLuminanceContribution > 0.0)\n    {\n        float yMix = Luminance(color);\n        float ySky = Luminance(rayMissColor);\n        float yTarget = neighborFilled ? ySky : max(yMix, ySky);\n        float3 aligned = color * (yTarget / max(yMix, 1e-4));\n        color = lerp(color, aligned, saturate(_SkyLuminanceContribution));\n    }\n\n    // TODO: Remove me when you can find where the nans come from\n    if (AnyIsNaN(color))\n        color = 0.0f;\n\n    color *= GetCurrentExposureMultiplier();\n    float3 hsv = RgbToHsv(color);\n    hsv.z = clamp(hsv.z, 0.0, SSGI_CLAMP_VALUE);\n    _IndirectDiffuseTextureRW[currentCoord] = HsvToRgb(hsv);",
+        "replace": "    // Metal 防雪花：拦截 NaN / +Inf / 负值，避免 +Inf 绕过 AnyIsNaN 后在亮度对齐或 RgbToHsv 中转成 NaN。\n    uint3 preInt = asuint(color);\n    if (Max3(preInt.r, preInt.g, preInt.b) >= 0x7F800000)\n        color = 0.0f;\n    uint3 skyInt = asuint(rayMissColor);\n    if (Max3(skyInt.r, skyInt.g, skyInt.b) >= 0x7F800000)\n        rayMissColor = 0.0f;\n\n    // 最终色再向天光对齐亮度（色度保留）；真命中/直接采样不压暗。\n    if (_SkyLuminanceContribution > 0.0)\n    {\n        float yMix = Luminance(color);\n        float ySky = Luminance(rayMissColor);\n        float yTarget = neighborFilled ? ySky : max(yMix, ySky);\n        float3 aligned = color * (yTarget / max(yMix, 1e-4));\n        color = lerp(color, aligned, saturate(_SkyLuminanceContribution));\n    }\n\n    color *= GetCurrentExposureMultiplier();\n    uint3 postInt = asuint(color);\n    if (Max3(postInt.r, postInt.g, postInt.b) >= 0x7F800000)\n        color = 0.0f;\n    float3 hsv = RgbToHsv(color);\n    hsv.z = clamp(hsv.z, 0.0, SSGI_CLAMP_VALUE);\n    float3 finalColor = HsvToRgb(hsv);\n    uint3 finInt = asuint(finalColor);\n    _IndirectDiffuseTextureRW[currentCoord] = (Max3(finInt.r, finInt.g, finInt.b) < 0x7F800000) ? finalColor : 0.0f;"
+      }
+    ]
+  },
+  {
+    "id": "diffuse-denoiser-metal-nan-guard",
+    "relativePath": "UserPackages/com.unity.render-pipelines.universal@14.0.12/Shaders/RendererFeatures/Denoiser/DiffuseDenoiser.compute",
+    "rules": [
+      {
+        "find": "    // Compute the sigma value\n    const float sigma = 0.9 * denoisingRadius;",
+        "replace": "    // Compute the sigma value (clamp away from 0 to prevent 0/0 NaN in gaussian on Metal)\n    const float sigma = max(0.9 * denoisingRadius, 1e-4f);"
+      },
+      {
+        "find": "        // If the tapped pixel is a background pixel or too far from the center pixel\n        if (tapData.z01 == UNITY_RAW_FAR_CLIP_VALUE || tapData.isUnlit || abs(tapData.zNF - hClip.w) > 0.1)\n            continue;",
+        "replace": "        // If the tapped pixel is a background pixel or too far from the center pixel\n        if (tapData.z01 >= 1.0f - 1e-5f || tapData.isUnlit || abs(tapData.zNF - hClip.w) > 0.1)\n            continue;"
+      },
+      {
+        "find": "    // Normalize the result\n    #if SINGLE_CHANNEL\n    _DenoiseOutputTextureRW[currentCoord] = colorSum / wSum;\n    #else\n    _DenoiseOutputTextureRW[currentCoord] = float4(colorSum / wSum, 1.0);\n    #endif",
+        "replace": "    // Normalize the result (sanitize NaN/Inf on Metal before writing denoised buffer)\n    #if SINGLE_CHANNEL\n    float outVal = colorSum / max(wSum, 1e-6f);\n    _DenoiseOutputTextureRW[currentCoord] = isfinite(outVal) ? max(outVal, 0.0f) : 0.0f;\n    #else\n    float3 outCol = colorSum / max(wSum, 1e-6f);\n    uint3 outInt = asuint(outCol);\n    _DenoiseOutputTextureRW[currentCoord] = float4((Max3(outInt.r, outInt.g, outInt.b) < 0x7F800000) ? outCol : 0.0f, 1.0);\n    #endif"
+      },
+      {
+        "find": "    float3 lighting = LOAD_TEXTURE2D_X(_DenoiseInputTexture, sampleCoord).xyz;\n    gs_cacheLighting[groupIndex] = PackToR11G11B10f(lighting);",
+        "replace": "    float3 lighting = LOAD_TEXTURE2D_X(_DenoiseInputTexture, sampleCoord).xyz;\n    uint3 litInt = asuint(lighting);\n    lighting = (Max3(litInt.r, litInt.g, litInt.b) < 0x7F800000) ? lighting : 0.0f;\n    gs_cacheLighting[groupIndex] = PackToR11G11B10f(lighting);"
+      }
+    ]
+  }
+]

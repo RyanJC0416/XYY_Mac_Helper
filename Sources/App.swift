@@ -326,6 +326,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         state?.stopBinToolsService()
         state?.submitBridge.terminateIfRunning()
+        state?.launcherStore.stopLanHostServerSync()
+        state?.launcherStore.localBuild.stopMonitorSync()
+        state?.launcherStore.cancelActiveTask()
     }
 
     private static let shortFmt: DateFormatter = {

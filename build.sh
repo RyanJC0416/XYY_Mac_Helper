@@ -83,7 +83,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key><string>XYY_Mac_Helper</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleShortVersionString</key><string>2.17.3</string>
+    <key>CFBundleShortVersionString</key><string>2.18.0</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
@@ -97,7 +97,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>NSDesktopFolderUsageDescription</key><string>GpuSafeGuard 可能需要读取桌面上的 Unity 项目文件。</string>
     <key>NSDocumentsFolderUsageDescription</key><string>GpuSafeGuard 可能需要读取文档目录中的 Unity 项目文件。</string>
     <key>NSDownloadsFolderUsageDescription</key><string>GpuSafeGuard 可能需要读取下载目录中的更新包。</string>
-    <key>NSLocalNetworkUsageDescription</key><string>XYY_Mac_Helper 的 QA 御令台与 PSP 服务器版本工具需要访问局域网内的共享配置服务与测试服务器。</string>
+    <key>NSLocalNetworkUsageDescription</key><string>XYY_Mac_Helper 的 QA 御令台、PSP 服务器版本与打包版内网分发需要访问及提供局域网共享服务。</string>
 </dict>
 </plist>
 EOF
@@ -111,6 +111,7 @@ cat > "$APP/Contents/Resources/entitlements.plist" <<EOF
     <key>com.apple.security.files.user-selected.read-write</key><true/>
     <key>com.apple.security.files.bookmarks.app-scope</key><true/>
     <key>com.apple.security.network.client</key><true/>
+    <key>com.apple.security.network.server</key><true/>
 </dict>
 </plist>
 EOF
@@ -133,6 +134,7 @@ codesign --force --sign - \
 codesign --verify --strict "$STAGE_APP"
 rm -rf "$APP"
 ditto --norsrc "$STAGE_APP" "$APP"
+xattr -cr "$APP" 2>/dev/null || true
 rm -rf "$STAGE_DIR"
 
 echo "Built: $APP ($(du -sh "$APP" | cut -f1))"

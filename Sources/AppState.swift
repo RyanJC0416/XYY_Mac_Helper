@@ -799,7 +799,7 @@ final class AppState: ObservableObject {
         exporterError = nil
         exporterLastResult = nil
         exporterLastBinResult = nil
-        exporterLogStore.beginRun(initialMessage: "[开始] 直接运行 macOS 原生 BinCmd 生成 data.bytes...")
+        exporterLogStore.beginRun(initialMessage: "[开始] 运行 macOS 原生 BinCmd 生成客户端 data.bytes 与服务端 .svrbin...")
         executeExporter(args: ["run-bintools", "--stream", "--json"])
     }
 

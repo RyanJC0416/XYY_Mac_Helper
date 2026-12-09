@@ -1,6 +1,8 @@
 import Foundation
 import SwiftUI
+import Combine
 import AppKit
+import Darwin
 
 // MARK: - 打包版客户端数据模型（与 Resources/launcher/xyy_launcher.py 对齐）
 
@@ -118,6 +120,204 @@ struct LauncherPlayerLogResult: Codable, Sendable {
     let content: String
 }
 
+// MARK: - Mac 原生 (.app) 内网分发与自建服务模型
+
+enum LauncherPlatformMode: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case macLocalBuild = "mac_local_build"
+    case macNative = "mac_native"
+    case windowsWine = "windows_wine"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .macLocalBuild: return "Mac 本地构建"
+        case .macNative: return "Mac 原生 (.app)"
+        case .windowsWine: return "Windows (CrossOver/Wine)"
+        }
+    }
+}
+
+struct MacAppManifest: Codable, Equatable, Sendable {
+    let schema: Int?
+    let platform: String?
+    let app_name: String
+    let bundle_name: String?
+    let bundle_id: String?
+    let version: String
+    let short_version: String?
+    let bundle_version: String?
+    let timestamp: String
+    let package_name: String?
+    let cl: String?
+    let build_timestamp: String?
+    let archive: String
+    let archive_format: String?
+    let size: Int64
+    let sha256: String
+    let executable: String?
+    let note: String?
+
+    var displayPackageTitle: String {
+        if let pkg = package_name, !pkg.isEmpty { return pkg }
+        if let c = cl, !c.isEmpty, let bt = build_timestamp, !bt.isEmpty {
+            return "XYY_Mac_CL\(c)_\(bt)"
+        }
+        return "\(app_name) v\(version)"
+    }
+}
+
+struct MacPullPreset: Codable, Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    var label: String
+    var url: String
+    var lastUsedAt: String?
+    var packageName: String? = nil
+    var cl: String? = nil
+    var buildTimestamp: String? = nil
+
+    var displayTitle: String {
+        if let pkg = packageName, !pkg.isEmpty { return pkg }
+        if let c = cl, !c.isEmpty, let bt = buildTimestamp, !bt.isEmpty {
+            return "XYY_Mac_CL\(c)_\(bt)"
+        }
+        return label
+    }
+
+    var chronologicalSortKey: String {
+        if let bt = buildTimestamp, !bt.isEmpty { return bt }
+        if let lu = lastUsedAt, !lu.isEmpty { return "00000000_\(lu)" }
+        return ""
+    }
+}
+
+struct MacInspectResult: Codable, Equatable, Sendable {
+    let success: Bool
+    let resolved_url: String?
+    let manifest_url: String?
+    let archive_url: String?
+    let manifest: MacAppManifest?
+    let direct_archive: Bool?
+    let error: String?
+}
+
+struct MacInstalledAppItem: Codable, Identifiable, Equatable, Sendable {
+    var id: String { path }
+    let path: String
+    let slot_dir: String?
+    let app_name: String
+    let bundle_name: String?
+    let bundle_id: String?
+    let package_name: String
+    let cl: String?
+    let build_timestamp: String?
+    let version: String
+    let installed_at: String?
+    let source_url: String?
+    let size_bytes: Int64
+    let running: Bool
+    let running_pids: [Int]
+    let manifest: MacAppManifest?
+
+    var isLocalBuildSource: Bool {
+        source_url == "local_build"
+    }
+}
+
+struct MacNativeStatusResult: Codable, Equatable, Sendable {
+    let success: Bool
+    let install_dir: String
+    let installed_app_path: String
+    let app_name: String?
+    let installed: Bool
+    let running: Bool
+    let running_pids: [Int]
+    let local_manifest: MacAppManifest?
+    let installed_at: String?
+    let source_url: String?
+    let installed_apps: [MacInstalledAppItem]?
+    let lan_ips: [String]
+    let player_log_path: String?
+}
+
+enum LanNetworkUtil {
+    static func detectLocalIPv4s() -> [String] {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else {
+            return []
+        }
+        defer { freeifaddrs(ifaddr) }
+
+        var candidates: [(iface: String, ip: String)] = []
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            let flags = UInt32(current.pointee.ifa_flags)
+            let isUp = (flags & UInt32(IFF_UP | IFF_RUNNING)) == UInt32(IFF_UP | IFF_RUNNING)
+            let isLoopback = (flags & UInt32(IFF_LOOPBACK)) != 0
+            if isUp && !isLoopback, let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                let iface = String(cString: current.pointee.ifa_name)
+                let virtualPrefixes = ["lo", "awdl", "llw", "anpi", "utun", "gif", "stf"]
+                if virtualPrefixes.contains(where: { iface.hasPrefix($0) }) {
+                    ptr = current.pointee.ifa_next
+                    continue
+                }
+                var ipBuffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var addrIn = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr
+                if inet_ntop(AF_INET, &addrIn, &ipBuffer, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: ipBuffer)
+                    if !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") && ip != "0.0.0.0" {
+                        candidates.append((iface: iface, ip: ip))
+                    }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+
+        func rank(_ iface: String) -> Int {
+            if iface == "en0" { return 0 }
+            if iface == "en1" { return 1 }
+            if iface.hasPrefix("en") { return 2 }
+            if iface.hasPrefix("bridge") { return 3 }
+            return 4
+        }
+
+        candidates.sort { a, b in
+            let ra = rank(a.iface)
+            let rb = rank(b.iface)
+            if ra != rb { return ra < rb }
+            return a.iface < b.iface
+        }
+
+        var unique: [String] = []
+        for item in candidates where !unique.contains(item.ip) {
+            unique.append(item.ip)
+        }
+        return unique
+    }
+
+    static func normalizedHTTPURL(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+        if !s.lowercased().hasPrefix("http://") && !s.lowercased().hasPrefix("https://") {
+            s = "http://" + s
+        }
+        while s.hasSuffix("/") {
+            s.removeLast()
+        }
+        return s
+    }
+
+    static func isValidHTTPURL(_ raw: String) -> Bool {
+        let norm = normalizedHTTPURL(raw)
+        guard !norm.isEmpty, let comps = URLComponents(string: norm),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host, !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+}
+
 struct LauncherLogEntry: Identifiable, Equatable, Sendable {
     let id = UUID()
     let level: String
@@ -152,6 +352,17 @@ private struct LauncherStreamEnvelope: Decodable {
     let speed_mb_s: Double?
     let eta_sec: Int?
     let current_file: String?
+    let port: Int?
+    let lan_ips: [String]?
+    let urls: [String]?
+    let manifest_url: String?
+    let archive_url: String?
+    let app_path: String?
+    let version: String?
+    let package_name: String?
+    let cl: String?
+    let build_timestamp: String?
+    let manifest: MacAppManifest?
 }
 
 // MARK: - 进程桥接（JSON + 流式事件 + 中止）
@@ -277,6 +488,169 @@ final class LauncherBridge: @unchecked Sendable {
     }
 }
 
+// MARK: - 独立本机内网 HTTP 分发服务进程管理（与前景拉取任务解耦）
+
+final class LanHostBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var stdinPipe: Pipe?
+    private var generation: UInt64 = 0
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    func start(
+        appPath: String,
+        port: Int,
+        forceRepack: Bool,
+        cl: String = "",
+        buildTimestamp: String = "",
+        packageName: String = "",
+        onLine: @escaping @Sendable (String) -> Void,
+        onExit: @escaping @Sendable (Int32) -> Void
+    ) {
+        stop()
+        guard let script = LauncherBridge.scriptPath() else {
+            onLine(#"{"event":"result","success":false,"message":"App 包内缺少 launcher/xyy_launcher.py"}"#)
+            onExit(1)
+            return
+        }
+
+        let myGen: UInt64 = withLock {
+            self.generation &+= 1
+            return self.generation
+        }
+
+        var args = ["-u", script, "--workspace", "", "mac-serve", "--app-path", appPath, "--port", "\(port)", "--stream"]
+        if forceRepack {
+            args.append("--force-repack")
+        }
+        if !cl.isEmpty { args.append(contentsOf: ["--cl", cl]) }
+        if !buildTimestamp.isEmpty { args.append(contentsOf: ["--build-timestamp", buildTimestamp]) }
+        if !packageName.isEmpty { args.append(contentsOf: ["--package-name", packageName]) }
+
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let isCurrent: () -> Bool = { self.withLock { self.generation == myGen } }
+            guard isCurrent() else { return }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.arguments = args
+            let inPipe = Pipe()
+            let outPipe = Pipe()
+            proc.standardInput = inPipe
+            proc.standardOutput = outPipe
+            proc.standardError = outPipe
+
+            let registered = self.withLock { () -> Bool in
+                guard self.generation == myGen else { return false }
+                self.process = proc
+                self.stdinPipe = inPipe
+                return true
+            }
+            guard registered else { return }
+
+            do {
+                try proc.run()
+            } catch {
+                let stillCurrent = self.withLock { () -> Bool in
+                    guard self.generation == myGen else { return false }
+                    self.process = nil
+                    self.stdinPipe = nil
+                    return true
+                }
+                if stillCurrent {
+                    onLine(#"{"event":"result","success":false,"message":"启动内网 HTTP 服务进程失败"}"#)
+                    onExit(1)
+                }
+                return
+            }
+
+            let handle = outPipe.fileHandleForReading
+            var buffer = Data()
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                buffer.append(chunk)
+                while let nl = buffer.firstIndex(of: 0x0A) {
+                    let lineData = buffer.subdata(in: 0..<nl)
+                    buffer.removeSubrange(0...nl)
+                    if let text = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: CharacterSet(charactersIn: "\r")),
+                       !text.isEmpty, isCurrent() {
+                        onLine(text)
+                    }
+                }
+            }
+            if !buffer.isEmpty,
+               let tail = String(data: buffer, encoding: .utf8)?.trimmingCharacters(in: .newlines),
+               !tail.isEmpty, isCurrent() {
+                onLine(tail)
+            }
+            proc.waitUntilExit()
+            let code = proc.terminationStatus
+            let stillCurrent = self.withLock { () -> Bool in
+                guard self.generation == myGen else { return false }
+                self.process = nil
+                self.stdinPipe = nil
+                return true
+            }
+            if stillCurrent {
+                onExit(code)
+            }
+        }
+    }
+
+    func stop() {
+        let (proc, pipe) = withLock { () -> (Process?, Pipe?) in
+            generation &+= 1
+            let p = process
+            let inP = stdinPipe
+            process = nil
+            stdinPipe = nil
+            return (p, inP)
+        }
+        if let pipe {
+            if let data = "quit\n".data(using: .utf8) {
+                try? pipe.fileHandleForWriting.write(contentsOf: data)
+            }
+            try? pipe.fileHandleForWriting.close()
+        }
+        if let proc, proc.isRunning {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                if proc.isRunning { proc.terminate() }
+            }
+        }
+    }
+
+    func stopSync() {
+        let (proc, pipe) = withLock { () -> (Process?, Pipe?) in
+            generation &+= 1
+            let p = process
+            let inP = stdinPipe
+            process = nil
+            stdinPipe = nil
+            return (p, inP)
+        }
+        if let pipe {
+            if let data = "quit\n".data(using: .utf8) {
+                try? pipe.fileHandleForWriting.write(contentsOf: data)
+            }
+            try? pipe.fileHandleForWriting.close()
+        }
+        if let proc, proc.isRunning {
+            proc.terminate()
+            let deadline = Date().addingTimeInterval(0.6)
+            while proc.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+    }
+}
+
 // MARK: - 主状态管理（LauncherStore · 默认 Apple Silicon 最高性能档位）
 
 @MainActor
@@ -337,6 +711,56 @@ final class LauncherStore: ObservableObject {
         didSet { UserDefaults.standard.set(extraArgs, forKey: "xyy.launcher.extraArgs") }
     }
 
+    // 平台模式切换与 Mac 原生 (.app) 局域网拉取 / 本机分发配置
+    @Published var platformMode: LauncherPlatformMode = .windowsWine {
+        didSet { UserDefaults.standard.set(platformMode.rawValue, forKey: "xyy.launcher.platformMode") }
+    }
+    @Published var macPullURL: String = "" {
+        didSet { UserDefaults.standard.set(macPullURL, forKey: "xyy.launcher.macPullURL") }
+    }
+    @Published var macInstallDir: String = "" {
+        didSet { UserDefaults.standard.set(macInstallDir, forKey: "xyy.launcher.macInstallDir") }
+    }
+    @Published var macShareAppPath: String = "" {
+        didSet { UserDefaults.standard.set(macShareAppPath, forKey: "xyy.launcher.macShareAppPath") }
+    }
+    @Published var macHostPort: Int = 18080 {
+        didSet {
+            let clamped = min(max(macHostPort, 1024), 65535)
+            UserDefaults.standard.set(clamped, forKey: "xyy.launcher.macHostPort")
+        }
+    }
+    @Published var macExtraArgs: String = "" {
+        didSet { UserDefaults.standard.set(macExtraArgs, forKey: "xyy.launcher.macExtraArgs") }
+    }
+    @Published var macDisplayMode: String = "default" {
+        didSet { UserDefaults.standard.set(macDisplayMode, forKey: "xyy.launcher.macDisplayMode") }
+    }
+    @Published var macResolutionPreset: String = "default" {
+        didSet { UserDefaults.standard.set(macResolutionPreset, forKey: "xyy.launcher.macResolutionPreset") }
+    }
+
+    @Published var macStatus: MacNativeStatusResult? = nil
+    @Published var macRemoteManifest: MacAppManifest? = nil
+    @Published var macRemoteInspectError: String? = nil
+    @Published var macInspectingRemote: Bool = false
+    @Published var macLoadingStatus: Bool = false
+    @Published var macPullPresets: [MacPullPreset] = []
+
+    @Published var detectedLanIPs: [String] = []
+    @Published var lanHostRunning: Bool = false
+    @Published var lanHostStarting: Bool = false
+    @Published var lanHostPortActual: Int = 18080
+    @Published var lanHostURLs: [String] = []
+    @Published var lanHostArchiveURL: String = ""
+    @Published var lanHostManifest: MacAppManifest? = nil
+    @Published var lanHostError: String? = nil
+    @Published var isDeployingLocalApp: Bool = false
+    @Published var lastDeployedPackageName: String = ""
+    @Published var selectedMacAppPath: String = "" {
+        didSet { UserDefaults.standard.set(selectedMacAppPath, forKey: "xyy.launcher.selectedMacAppPath") }
+    }
+
     @Published var loadingStatus: Bool = false
     @Published var loadingRevisions: Bool = false
     @Published var isRunningTask: Bool = false
@@ -364,9 +788,18 @@ final class LauncherStore: ObservableObject {
     @Published var noticeMessage: String? = nil
     @Published var noticeIsError: Bool = false
 
+    let localBuild = LocalBuildStore()
+    private var localBuildCancellable: AnyCancellable?
     private let bridge = LauncherBridge()
+    private let lanHostBridge = LanHostBridge()
     private var noticeTask: Task<Void, Never>?
     private static let maxLogs = 600
+
+    private static var macPresetsFileURL: URL {
+        AppPaths.supportDir
+            .appendingPathComponent("launcher", isDirectory: true)
+            .appendingPathComponent("mac_presets.json")
+    }
 
     init() {
         let d = UserDefaults.standard
@@ -387,10 +820,87 @@ final class LauncherStore: ObservableObject {
         if let v = d.string(forKey: "xyy.launcher.unityGfxApi"), !v.isEmpty { unityGfxApi = v }
         if let v = d.string(forKey: "xyy.launcher.windowMode"), !v.isEmpty { windowMode = v }
         if let v = d.string(forKey: "xyy.launcher.extraArgs") { extraArgs = v }
+
+        if let rawMode = d.string(forKey: "xyy.launcher.platformMode"),
+           let mode = LauncherPlatformMode(rawValue: rawMode) {
+            platformMode = mode
+        }
+        if let v = d.string(forKey: "xyy.launcher.macPullURL") { macPullURL = v }
+        if let v = d.string(forKey: "xyy.launcher.macInstallDir") { macInstallDir = v }
+        if let v = d.string(forKey: "xyy.launcher.macShareAppPath") { macShareAppPath = v }
+        if d.object(forKey: "xyy.launcher.macHostPort") != nil {
+            let p = d.integer(forKey: "xyy.launcher.macHostPort")
+            if p >= 1024 && p <= 65535 { macHostPort = p }
+        }
+        if let v = d.string(forKey: "xyy.launcher.macExtraArgs") { macExtraArgs = v }
+        if let v = d.string(forKey: "xyy.launcher.macDisplayMode") { macDisplayMode = v }
+        if let v = d.string(forKey: "xyy.launcher.macResolutionPreset") { macResolutionPreset = v }
+        if let v = d.string(forKey: "xyy.launcher.selectedMacAppPath") { selectedMacAppPath = v }
+
+        loadMacPresets()
+        detectedLanIPs = LanNetworkUtil.detectLocalIPv4s()
+        // 转发嵌套 localBuild 变更，确保顶部状态栏与主卡片同步刷新
+        localBuildCancellable = localBuild.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        localBuild.onBuildCompleted = { [weak self] summary in
+            guard let self, let appPath = summary.app_path, !appPath.isEmpty else { return }
+            if self.localBuild.autoDeployToMacNative {
+                Task { @MainActor [weak self] in
+                    await self?.deployLocalBuildToMacInstallDir(
+                        appPath: appPath,
+                        cl: summary.cl ?? "",
+                        buildTimestamp: summary.build_timestamp ?? "",
+                        packageName: summary.package_name
+                    )
+                }
+            }
+            if self.localBuild.autoPublishLan {
+                self.publishLocalBuildToLanHost(
+                    appPath: appPath,
+                    cl: summary.cl ?? "",
+                    buildTimestamp: summary.build_timestamp ?? "",
+                    packageName: summary.package_name
+                )
+            }
+        }
     }
 
     var isGameRunning: Bool { status?.running ?? false }
     var isInstalled: Bool { status?.local.exec_exists ?? false }
+    var installedMacApps: [MacInstalledAppItem] { macStatus?.installed_apps ?? [] }
+    var selectedMacApp: MacInstalledAppItem? {
+        let apps = installedMacApps
+        if !selectedMacAppPath.isEmpty, let matched = apps.first(where: { $0.path == selectedMacAppPath }) {
+            return matched
+        }
+        return apps.first
+    }
+    var isMacAppInstalled: Bool { !installedMacApps.isEmpty || (macStatus?.installed ?? false) }
+    var isMacAppRunning: Bool { selectedMacApp?.running ?? (macStatus?.running ?? false) }
+    var normalizedMacPullURL: String { LanNetworkUtil.normalizedHTTPURL(macPullURL) }
+    var isMacPullURLValid: Bool { LanNetworkUtil.isValidHTTPURL(macPullURL) }
+    var isMacUpToDate: Bool {
+        guard isMacAppInstalled,
+              let remoteSha = macRemoteManifest?.sha256.lowercased(), !remoteSha.isEmpty,
+              let localSha = macStatus?.local_manifest?.sha256.lowercased(), !localSha.isEmpty else {
+            return false
+        }
+        return remoteSha == localSha
+    }
+    var effectiveMacInstallDir: String {
+        let p = macInstallDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.isEmpty {
+            return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Games/XYY_Mac_Builds").path
+        }
+        return p
+    }
+    var displayMacInstallDir: String {
+        let p = effectiveMacInstallDir
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if p.hasPrefix(home) { return "~" + p.dropFirst(home.count) }
+        return p
+    }
     var isWineMode: Bool { engineMode == "wine" }
     var isActiveEngineReady: Bool {
         guard let st = status else { return false }
@@ -824,5 +1334,480 @@ final class LauncherStore: ObservableObject {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         return f.string(from: Date())
+    }
+
+    // MARK: - Mac 原生 (.app) 预设持久化与状态刷新
+
+    private func loadMacPresets() {
+        let url = Self.macPresetsFileURL
+        guard let data = try? Data(contentsOf: url),
+              let items = try? JSONDecoder().decode([MacPullPreset].self, from: data) else {
+            return
+        }
+        macPullPresets = Self.sortMacPresetsChronologically(items)
+    }
+
+    private static func sortMacPresetsChronologically(_ items: [MacPullPreset]) -> [MacPullPreset] {
+        items.sorted { a, b in
+            let ka = a.chronologicalSortKey
+            let kb = b.chronologicalSortKey
+            if ka != kb { return ka > kb }
+            return a.displayTitle > b.displayTitle
+        }
+    }
+
+    private func saveMacPresets() {
+        let url = Self.macPresetsFileURL
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(macPullPresets) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func saveCurrentMacPreset(label: String? = nil) {
+        let norm = normalizedMacPullURL
+        guard LanNetworkUtil.isValidHTTPURL(norm) else {
+            showNotice("当前拉取 URL 无效，无法保存预设", isError: true)
+            return
+        }
+        upsertMacPreset(url: norm, label: label)
+        showNotice("已保存拉取地址到本机预设列表", isError: false)
+    }
+
+    private func upsertMacPreset(
+        url: String,
+        label: String? = nil,
+        manifest: MacAppManifest? = nil
+    ) {
+        let norm = LanNetworkUtil.normalizedHTTPURL(url)
+        guard !norm.isEmpty else { return }
+        let defaultLabel: String = {
+            if let l = label?.trimmingCharacters(in: .whitespacesAndNewlines), !l.isEmpty { return l }
+            if let m = manifest { return m.displayPackageTitle }
+            if let comps = URLComponents(string: norm), let host = comps.host {
+                return comps.port.map { "\(host):\($0)" } ?? host
+            }
+            return norm
+        }()
+        let ts = Self.nowString()
+        macPullPresets.removeAll { LanNetworkUtil.normalizedHTTPURL($0.url) == norm }
+        macPullPresets.insert(
+            MacPullPreset(
+                id: UUID().uuidString,
+                label: defaultLabel,
+                url: norm,
+                lastUsedAt: ts,
+                packageName: manifest?.package_name,
+                cl: manifest?.cl,
+                buildTimestamp: manifest?.build_timestamp
+            ),
+            at: 0
+        )
+        macPullPresets = Self.sortMacPresetsChronologically(macPullPresets)
+        if macPullPresets.count > 20 {
+            macPullPresets = Array(macPullPresets.prefix(20))
+        }
+        saveMacPresets()
+    }
+
+    func removeMacPreset(id: String) {
+        macPullPresets.removeAll { $0.id == id }
+        saveMacPresets()
+    }
+
+    func clearMacPresets() {
+        macPullPresets.removeAll()
+        saveMacPresets()
+        showNotice("已清空本机拉取地址历史", isError: false)
+    }
+
+    func refreshDetectedLanIPs() {
+        let swiftIPs = LanNetworkUtil.detectLocalIPv4s()
+        if !swiftIPs.isEmpty {
+            detectedLanIPs = swiftIPs
+        }
+    }
+
+    func refreshMacStatus(alsoInspectRemote: Bool = false, userTriggered: Bool = false) async {
+        macLoadingStatus = true
+        defer { macLoadingStatus = false }
+        refreshDetectedLanIPs()
+        var args = ["mac-status", "--json"]
+        let dir = macInstallDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dir.isEmpty {
+            args.append(contentsOf: ["--install-dir", dir])
+        }
+        do {
+            let st = try await bridge.runJSON(MacNativeStatusResult.self, workspace: "", subcommandArgs: args)
+            self.macStatus = st
+            if self.macInstallDir.isEmpty && !st.install_dir.isEmpty {
+                self.macInstallDir = st.install_dir
+            }
+            let apps = st.installed_apps ?? []
+            if let first = apps.first {
+                if self.selectedMacAppPath.isEmpty || !apps.contains(where: { $0.path == self.selectedMacAppPath }) {
+                    self.selectedMacAppPath = first.path
+                }
+            } else {
+                self.selectedMacAppPath = ""
+            }
+            if !st.lan_ips.isEmpty {
+                self.detectedLanIPs = st.lan_ips
+            }
+            if alsoInspectRemote && isMacPullURLValid {
+                await checkMacRemoteManifest(savePreset: true, userTriggered: userTriggered)
+            } else if userTriggered {
+                let txt = st.installed ? "本地已安装 \(st.app_name ?? ".app")" : "本地尚未拉取 Mac .app"
+                showNotice("已刷新 Mac 原生状态：\(txt)", isError: false)
+            }
+        } catch {
+            showNotice("读取 Mac 原生包状态失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func checkMacRemoteManifest(savePreset: Bool = true, userTriggered: Bool = false) async {
+        let norm = normalizedMacPullURL
+        guard LanNetworkUtil.isValidHTTPURL(norm) else {
+            macRemoteInspectError = "请输入合法的 http:// 或 https:// 局域网地址"
+            if userTriggered { showNotice(macRemoteInspectError!, isError: true) }
+            return
+        }
+        macInspectingRemote = true
+        macRemoteInspectError = nil
+        defer { macInspectingRemote = false }
+        do {
+            let res = try await bridge.runJSON(MacInspectResult.self, workspace: "", subcommandArgs: ["mac-inspect", "--url", norm, "--json"])
+            self.macRemoteManifest = res.manifest
+            self.macRemoteInspectError = nil
+            if savePreset {
+                upsertMacPreset(url: norm, label: res.manifest?.displayPackageTitle, manifest: res.manifest)
+            }
+            if userTriggered, let m = res.manifest {
+                showNotice("远端包有效：\(m.displayPackageTitle)（\(Self.formatBytes(m.size))）", isError: false)
+            }
+        } catch {
+            self.macRemoteManifest = nil
+            self.macRemoteInspectError = error.localizedDescription
+            if userTriggered {
+                showNotice("校验远端地址失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func pullMacApp(force: Bool = false) async {
+        guard !isRunningTask else {
+            showNotice("已有任务正在执行（\(currentTaskTitle)）", isError: true)
+            return
+        }
+        let norm = normalizedMacPullURL
+        guard LanNetworkUtil.isValidHTTPURL(norm) else {
+            showNotice("请先输入合法的局域网拉取 URL", isError: true)
+            return
+        }
+        var args = ["mac-pull", "--url", norm, "--stream"]
+        let dir = macInstallDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dir.isEmpty {
+            args.append(contentsOf: ["--install-dir", dir])
+        }
+        if force { args.append("--force") }
+        let ok = await runStreamingTask(workspace: "", title: "拉取并安装 Mac .app", args: args)
+        if ok {
+            upsertMacPreset(url: norm, label: macRemoteManifest?.displayPackageTitle, manifest: macRemoteManifest)
+            await refreshMacStatus(alsoInspectRemote: false)
+        }
+    }
+
+    func launchMacApp(appPath: String? = nil) async {
+        guard !isRunningTask else {
+            showNotice("已有任务正在执行（\(currentTaskTitle)）", isError: true)
+            return
+        }
+        let targetApp = appPath ?? selectedMacApp?.path ?? macStatus?.installed_app_path ?? ""
+        if !targetApp.isEmpty {
+            selectedMacAppPath = targetApp
+        }
+        var args = ["mac-launch", "--stream"]
+        if !targetApp.isEmpty {
+            args.append(contentsOf: ["--app-path", targetApp])
+        }
+        let dir = macInstallDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dir.isEmpty {
+            args.append(contentsOf: ["--install-dir", dir])
+        }
+        let extra = effectiveMacLaunchArgs
+        if !extra.isEmpty {
+            args.append(contentsOf: ["--extra-args", extra])
+        }
+        let ok = await runStreamingTask(workspace: "", title: "启动 Mac 原生 .app", args: args)
+        if ok {
+            try? await Task.sleep(for: .seconds(0.8))
+            await refreshMacStatus(alsoInspectRemote: false)
+        }
+    }
+
+    var effectiveMacLaunchArgs: String {
+        let userExtra = macExtraArgs.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [String] = []
+        if !userExtra.contains("-screen-fullscreen") {
+            if macDisplayMode == "windowed" {
+                parts.append("-screen-fullscreen 0")
+            } else if macDisplayMode == "fullscreen" {
+                parts.append("-screen-fullscreen 1")
+            }
+        }
+        if !userExtra.contains("-screen-width") && !userExtra.contains("-screen-height") {
+            let dims = macResolutionPreset.split(separator: "x")
+            if dims.count == 2, let w = Int(dims[0]), let h = Int(dims[1]), w > 0, h > 0 {
+                parts.append("-screen-width \(w) -screen-height \(h)")
+            }
+        }
+        if !userExtra.isEmpty {
+            parts.append(userExtra)
+        }
+        return parts.joined(separator: " ")
+    }
+
+    func killMacApp(appPath: String? = nil) async {
+        let targetApp = appPath ?? selectedMacApp?.path ?? macStatus?.installed_app_path ?? ""
+        var args = ["mac-kill", "--json"]
+        if !targetApp.isEmpty {
+            args.append(contentsOf: ["--app-path", targetApp])
+        }
+        let dir = macInstallDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dir.isEmpty {
+            args.append(contentsOf: ["--install-dir", dir])
+        }
+        do {
+            let res = try await bridge.runJSON(LauncherSimpleResult.self, workspace: "", subcommandArgs: args)
+            showNotice(res.message ?? "已终止 Mac 应用进程", isError: !res.success)
+            appendLog(level: "WARN", message: res.message ?? "已终止 Mac 应用进程")
+            await refreshMacStatus(alsoInspectRemote: false)
+        } catch {
+            showNotice("强杀 Mac 应用失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func purgeMacApp(appPath: String? = nil) async {
+        guard !isRunningTask else {
+            showNotice("已有任务正在执行（\(currentTaskTitle)）", isError: true)
+            return
+        }
+        let targetApp = appPath ?? selectedMacApp?.path ?? macStatus?.installed_app_path ?? ""
+        var args = ["mac-purge", "--json"]
+        if !targetApp.isEmpty {
+            args.append(contentsOf: ["--app-path", targetApp])
+        }
+        let dir = macInstallDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dir.isEmpty {
+            args.append(contentsOf: ["--install-dir", dir])
+        }
+        do {
+            let res = try await bridge.runJSON(LauncherSimpleResult.self, workspace: "", subcommandArgs: args)
+            let msg = res.message ?? "已清理本地 Mac 应用"
+            appendLog(level: res.success ? "OK" : "FAIL", message: msg)
+            showNotice(msg, isError: !res.success)
+            if selectedMacAppPath == targetApp {
+                selectedMacAppPath = ""
+            }
+            await refreshMacStatus(alsoInspectRemote: false)
+        } catch {
+            showNotice("清理失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func loadMacPlayerLog(appPath: String? = nil) async {
+        let targetApp = appPath ?? selectedMacApp?.path ?? macStatus?.installed_app_path ?? ""
+        var args = ["mac-player-log", "--tail", "150", "--json"]
+        if !targetApp.isEmpty {
+            args.append(contentsOf: ["--app-path", targetApp])
+        }
+        let dir = macInstallDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dir.isEmpty {
+            args.append(contentsOf: ["--install-dir", dir])
+        }
+        do {
+            let res = try await bridge.runJSON(LauncherPlayerLogResult.self, workspace: "", subcommandArgs: args)
+            self.playerLogPath = res.path
+            self.playerLogContent = res.content
+        } catch {
+            self.playerLogContent = "读取 Mac Player.log 失败：\(error.localizedDescription)"
+        }
+    }
+
+    var effectiveMacInstallDirDisplay: String {
+        let dir = macInstallDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dir.isEmpty { return dir }
+        if let stDir = macStatus?.install_dir, !stDir.isEmpty { return stDir }
+        return "~/Games/XYY_Mac_Native"
+    }
+
+    // MARK: - 本地构建产物一键部署到 Mac 原生安装目录
+
+    @discardableResult
+    func deployLocalBuildToMacInstallDir(
+        appPath: String,
+        cl: String = "",
+        buildTimestamp: String = "",
+        packageName: String = ""
+    ) async -> Bool {
+        let trimmedApp = appPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedApp.isEmpty, FileManager.default.fileExists(atPath: trimmedApp) else {
+            let msg = "未找到源应用包：\(appPath)"
+            localBuild.showNotice(msg, isError: true)
+            return false
+        }
+        guard !isRunningTask else {
+            let msg = "当前已有任务执行中（\(currentTaskTitle)），请稍候再试"
+            localBuild.showNotice(msg, isError: true)
+            return false
+        }
+
+        let dir = macInstallDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        isDeployingLocalApp = true
+        defer { isDeployingLocalApp = false }
+
+        var args = ["mac-install-local", "--source-app", trimmedApp, "--stream"]
+        if !dir.isEmpty { args += ["--install-dir", dir] }
+        if !cl.isEmpty { args += ["--cl", cl] }
+        if !buildTimestamp.isEmpty { args += ["--build-timestamp", buildTimestamp] }
+        if !packageName.isEmpty { args += ["--package-name", packageName] }
+
+        let displayName = packageName.isEmpty ? URL(fileURLWithPath: trimmedApp).lastPathComponent : packageName
+        localBuild.showNotice("正在将 \(displayName) 实体部署到 Mac 原生目录…", isError: false)
+
+        let ok = await runStreamingTask(workspace: "", title: "部署 \(displayName) 到 Mac 原生目录", args: args)
+        await refreshMacStatus(alsoInspectRemote: false)
+        if ok {
+            lastDeployedPackageName = displayName
+            localBuild.showNotice("已部署 \(displayName) 到 \(effectiveMacInstallDirDisplay)，可切到「Mac 原生 (.app)」启动", isError: false)
+        } else {
+            let errText = (noticeIsError ? noticeMessage : nil) ?? "部署到 Mac 原生目录失败"
+            localBuild.showNotice(errText, isError: true)
+        }
+        return ok
+    }
+
+    // MARK: - 本机内网分享 (LAN Host)
+
+    func publishLocalBuildToLanHost(
+        appPath: String,
+        cl: String = "",
+        buildTimestamp: String = "",
+        packageName: String = ""
+    ) {
+        macShareAppPath = appPath
+        startLanHostServer(forceRepack: true, cl: cl, buildTimestamp: buildTimestamp, packageName: packageName)
+    }
+
+    func startLanHostServer(
+        forceRepack: Bool = false,
+        cl: String = "",
+        buildTimestamp: String = "",
+        packageName: String = ""
+    ) {
+        let appPath = macShareAppPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !appPath.isEmpty, FileManager.default.fileExists(atPath: appPath) else {
+            let msg = "请先选择有效的本地 .app 应用包"
+            lanHostError = msg
+            showNotice(msg, isError: true)
+            return
+        }
+        lanHostStarting = true
+        lanHostRunning = false
+        lanHostError = nil
+        lanHostURLs = []
+        showLogDrawer = true
+        appendLog(level: "INFO", message: "▶ 启动本机内网 HTTP 分发服务（端口 \(macHostPort)）：\(appPath)")
+
+        lanHostBridge.start(
+            appPath: appPath,
+            port: macHostPort,
+            forceRepack: forceRepack,
+            cl: cl,
+            buildTimestamp: buildTimestamp,
+            packageName: packageName,
+            onLine: { [weak self] line in
+                Task { @MainActor [weak self] in
+                    self?.handleLanHostStreamLine(line)
+                }
+            },
+            onExit: { [weak self] code in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let wasRunning = self.lanHostRunning || self.lanHostStarting
+                    self.lanHostRunning = false
+                    self.lanHostStarting = false
+                    if code != 0 && code != 130 && wasRunning {
+                        let msg = self.lanHostError ?? "内网服务异常退出（exit=\(code)）"
+                        self.lanHostError = msg
+                        self.showNotice(msg, isError: true)
+                    }
+                }
+            }
+        )
+    }
+
+    func stopLanHostServer() {
+        lanHostBridge.stop()
+        lanHostRunning = false
+        lanHostStarting = false
+        appendLog(level: "WARN", message: "已请求停止本机内网 HTTP 分发服务")
+    }
+
+    func stopLanHostServerSync() {
+        lanHostBridge.stopSync()
+        lanHostRunning = false
+        lanHostStarting = false
+    }
+
+    private func handleLanHostStreamLine(_ line: String) {
+        guard let data = line.data(using: .utf8),
+              let env = try? JSONDecoder().decode(LauncherStreamEnvelope.self, from: data) else {
+            appendLog(level: "RAW", message: line)
+            return
+        }
+        switch env.event {
+        case "server_ready", "host_ready":
+            lanHostStarting = false
+            lanHostRunning = true
+            lanHostError = nil
+            if let p = env.port { lanHostPortActual = p }
+            if let ips = env.lan_ips, !ips.isEmpty { detectedLanIPs = ips }
+            if let urls = env.urls { lanHostURLs = urls }
+            if let aurl = env.archive_url { lanHostArchiveURL = aurl }
+            if let m = env.manifest { lanHostManifest = m }
+            if let first = lanHostURLs.first {
+                showNotice("内网分享服务已就绪：\(first)", isError: false)
+            }
+        case "log":
+            appendLog(level: env.level ?? "INFO", message: env.message ?? "", ts: env.ts)
+        case "progress":
+            if !isRunningTask {
+                if let st = env.stage, !st.isEmpty { progressStage = st }
+                if let frac = env.fraction {
+                    progressFraction = frac >= 0 ? min(max(frac, 0), 1) : nil
+                }
+                if let df = env.done_files { progressDoneFiles = df }
+                if let tf = env.total_files { progressTotalFiles = tf }
+                if let unit = env.item_unit, !unit.isEmpty { progressItemUnit = unit }
+                if let db = env.done_bytes { progressDoneBytes = db }
+                if let tb = env.total_bytes { progressTotalBytes = tb }
+                if let cf = env.current_file { progressCurrentFile = cf }
+            }
+        case "result":
+            lanHostStarting = false
+            let ok = env.success ?? false
+            if !ok {
+                lanHostRunning = false
+                let msg = env.error ?? env.message ?? "内网服务启动失败"
+                lanHostError = msg
+                showNotice(msg, isError: true)
+            } else {
+                lanHostRunning = false
+            }
+        default:
+            break
+        }
     }
 }

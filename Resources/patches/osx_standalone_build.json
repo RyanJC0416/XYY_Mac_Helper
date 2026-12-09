@@ -1,0 +1,286 @@
+[
+  {
+    "id": "osx-conn-login-type",
+    "relativePath": "Assets/Packages/GameSystems/Summer.NetworkSystem/ConnProtocolHandler.cs",
+    "rules": [
+      {
+        "find": "                    return E_ConnLoginOsType.E_CONN_LOGIN_OS_TYPE_WINDOWS;\n                case RuntimePlatform.OSXEditor:\n                    return E_ConnLoginOsType.E_CONN_LOGIN_OS_TYPE_WINDOWS;\n                case RuntimePlatform.IPhonePlayer:\n",
+        "replace": "                    return E_ConnLoginOsType.E_CONN_LOGIN_OS_TYPE_WINDOWS;\n                case RuntimePlatform.OSXEditor:\n                case RuntimePlatform.OSXPlayer:\n                    return E_ConnLoginOsType.E_CONN_LOGIN_OS_TYPE_WINDOWS;\n                case RuntimePlatform.IPhonePlayer:\n"
+      }
+    ]
+  },
+  {
+    "id": "osx-svo-pathfinder-skip",
+    "relativePath": "Assets/Packages/GameSystems/Summer.FindPath/SvoPathFinder.cs",
+    "rules": [
+      {
+        "find": "\n        private static readonly SemaphoreSlim _svo_load_semaphore = new(1, 1);\n\n        private readonly object _sync_root = new();\n",
+        "replace": "\n        private static readonly SemaphoreSlim _svo_load_semaphore = new(1, 1);\n#if UNITY_STANDALONE_OSX || UNITY_EDITOR_OSX\n        private static int _osx_svo_warned;\n#endif\n\n        private readonly object _sync_root = new();\n"
+      },
+      {
+        "find": "        private void _load_svo_data()\n        {\n            _low_svo_load_abort_flag?.Abort();\n            _high_svo_load_abort_flag?.Abort();\n",
+        "replace": "        private void _load_svo_data()\n        {\n#if UNITY_STANDALONE_OSX || UNITY_EDITOR_OSX\n            if (Interlocked.Exchange(ref _osx_svo_warned, 1) == 0)\n                Log.Warn(LogTags.FindPath, \"macOS 暂不支持 EcoSVO 原生插件，已跳过 SVO 寻路数据加载（地图 ID:{0}）\", _current_art_map_id);\n            return;\n#else\n            _low_svo_load_abort_flag?.Abort();\n            _high_svo_load_abort_flag?.Abort();\n"
+      },
+      {
+        "find": "            _load_svo_data_for_precision(is_high: false);\n            _load_svo_data_for_precision(is_high: true);\n        }\n\n",
+        "replace": "            _load_svo_data_for_precision(is_high: false);\n            _load_svo_data_for_precision(is_high: true);\n#endif\n        }\n\n"
+      }
+    ]
+  },
+  {
+    "id": "osx-xasset-longpath",
+    "relativePath": "Assets/3rdPlugins/xasset/Runtime/Foundation/Utility.cs",
+    "rules": [
+      {
+        "find": "        public static string GetLongPath(string path)\n        {\n#if UNITY_EDITOR\n            var longPath = @\"\\\\?\\\" + path;\n#else\n            var longPath = path;\n#endif\n            return longPath;\n        }\n\n",
+        "replace": "        public static string GetLongPath(string path)\n        {\n#if UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN\n            if (Path.DirectorySeparatorChar == '\\\\' && !string.IsNullOrEmpty(path) && !path.StartsWith(@\"\\\\?\\\"))\n            {\n                return @\"\\\\?\\\" + path;\n            }\n#endif\n            return path;\n        }\n\n"
+      }
+    ]
+  },
+  {
+    "id": "osx-xasset-platform-abi",
+    "relativePath": "Assets/3rdPlugins/xasset/Editor/Tools/PlatformTool.cs",
+    "rules": [
+      {
+        "find": "                    var abiValue = PlayerSettings.GetArchitecture(BuildTargetGroup.Standalone);\n                    abiStr = abiValue.ToString();\n                    break;\n                }\n",
+        "replace": "                    var abiValue = PlayerSettings.GetArchitecture(BuildTargetGroup.Standalone);\n                    abiStr = abiValue.ToString();\n                    break;\n                }\n                case BuildTarget.StandaloneOSX:\n                {\n                    var abiValue = PlayerSettings.GetArchitecture(BuildTargetGroup.Standalone);\n                    abiStr = ((UnityEditor.Build.OSArchitecture)abiValue).ToString();\n                    break;\n                }\n"
+      }
+    ]
+  },
+  {
+    "id": "osx-xasset-builder-dirs",
+    "relativePath": "Assets/3rdPlugins/xasset/Editor/Build/Builder.cs",
+    "rules": [
+      {
+        "find": "\n            versions.vcsAssetVersion = vcs_asset_version;\n            versions.Save(Settings.GetCachePath(Versions.Filename));\n            versions = BuildBundleVersions(versions, changes, currentBundlesInfo);\n            changes.Add(versions.GetFilename());\n",
+        "replace": "\n            versions.vcsAssetVersion = vcs_asset_version;\n            var versionsCachePath = Settings.GetCachePath(Versions.Filename);\n            Utility.CreateDirectoryIfNecessary(versionsCachePath);\n            versions.Save(versionsCachePath);\n            versions = BuildBundleVersions(versions, changes, currentBundlesInfo);\n            changes.Add(versions.GetFilename());\n"
+      },
+      {
+        "find": "            records.Set(versions.GetFilename(), changes.ToArray(), size);\n            var json = JsonUtility.ToJson(records);\n            File.WriteAllText(savePath, json);\n        }\n",
+        "replace": "            records.Set(versions.GetFilename(), changes.ToArray(), size);\n            var json = JsonUtility.ToJson(records);\n            Utility.CreateDirectoryIfNecessary(savePath);\n            File.WriteAllText(savePath, json);\n        }\n"
+      },
+      {
+        "find": "                    if (!File.Exists(to))\n                    {\n                        src.CopyTo(to, true);\n                        changes.Add(version.file);\n",
+        "replace": "                    if (!File.Exists(to))\n                    {\n                        Utility.CreateDirectoryIfNecessary(to);\n                        src.CopyTo(to, true);\n                        changes.Add(version.file);\n"
+      },
+      {
+        "find": "            var versionName = versions.GetFilename();\n            var versionInBundlesPath = Settings.GetDataPath(versionName);\n            versions.Save(versionInBundlesPath);\n            var versionInCurrentBundlesPath = Settings.GetCurrentBundlesPath(versionName);\n",
+        "replace": "            var versionName = versions.GetFilename();\n            var versionInBundlesPath = Settings.GetDataPath(versionName);\n            Utility.CreateDirectoryIfNecessary(versionInBundlesPath);\n            versions.Save(versionInBundlesPath);\n            var versionInCurrentBundlesPath = Settings.GetCurrentBundlesPath(versionName);\n"
+      },
+      {
+        "find": "            if (!File.Exists(versionInCurrentBundlesPath))\n            {\n                File.Copy(versionInBundlesPath, versionInCurrentBundlesPath, true);\n            }\n\n            versions.Save(Settings.GetCachePath(Versions.BundleFilename));\n\n            var currentBundlesPath = Settings.GetCurrentBuildPath(CurrentBundlesInfo.FileName);\n            var currentBundlesJson = JsonUtility.ToJson(currentBundlesInfo);\n            File.WriteAllText(currentBundlesPath, currentBundlesJson);\n            return versions;\n",
+        "replace": "            if (!File.Exists(versionInCurrentBundlesPath))\n            {\n                Utility.CreateDirectoryIfNecessary(versionInCurrentBundlesPath);\n                File.Copy(versionInBundlesPath, versionInCurrentBundlesPath, true);\n            }\n\n            var bundleVersionsCachePath = Settings.GetCachePath(Versions.BundleFilename);\n            Utility.CreateDirectoryIfNecessary(bundleVersionsCachePath);\n            versions.Save(bundleVersionsCachePath);\n\n            var currentBundlesPath = Settings.GetCurrentBuildPath(CurrentBundlesInfo.FileName);\n            var currentBundlesJson = JsonUtility.ToJson(currentBundlesInfo);\n            Utility.CreateDirectoryIfNecessary(currentBundlesPath);\n            File.WriteAllText(currentBundlesPath, currentBundlesJson);\n            return versions;\n"
+      },
+      {
+        "find": "            var updateInfo = Utility.LoadFromFile<UpdateInfo>(updateInfoInCachePath);\n            updateInfo.data = updateInfoData;\n            File.WriteAllText(updateInfoInCachePath, JsonUtility.ToJson(updateInfo));\n            var updateInfoPath = Settings.GetUpdateInfoPath(UpdateInfo.Filename);\n",
+        "replace": "            var updateInfo = Utility.LoadFromFile<UpdateInfo>(updateInfoInCachePath);\n            updateInfo.data = updateInfoData;\n            Utility.CreateDirectoryIfNecessary(updateInfoInCachePath);\n            File.WriteAllText(updateInfoInCachePath, JsonUtility.ToJson(updateInfo));\n            var updateInfoPath = Settings.GetUpdateInfoPath(UpdateInfo.Filename);\n"
+      },
+      {
+        "find": "            updateInfoRecords.AddRecord(record);\n            var updateInfoRecordsJson = JsonUtility.ToJson(updateInfoRecords);\n            File.WriteAllText(updateInfoRecordsPath, updateInfoRecordsJson);\n            var currentUpdateInfoRecordsPath = Settings.GetCurrentUpdateInfoPath($\"{Settings.BranchAndRegionAndChannelName}_{UpdateInfoRecords.Filename}\");\n",
+        "replace": "            updateInfoRecords.AddRecord(record);\n            var updateInfoRecordsJson = JsonUtility.ToJson(updateInfoRecords);\n            Utility.CreateDirectoryIfNecessary(updateInfoRecordsPath);\n            File.WriteAllText(updateInfoRecordsPath, updateInfoRecordsJson);\n            var currentUpdateInfoRecordsPath = Settings.GetCurrentUpdateInfoPath($\"{Settings.BranchAndRegionAndChannelName}_{UpdateInfoRecords.Filename}\");\n"
+      },
+      {
+        "find": "            var directories = new List<string>\n            {\n                Settings.BuildBundlesCachePath, Settings.BuildBundlesPath\n            };\n\n",
+        "replace": "            var directories = new List<string>\n            {\n                Settings.BuildBundlesCachePath,\n                Settings.BuildBundlesPath,\n                Settings.BuildLogPath,\n                Settings.CurrentBundlesPath,\n                Settings.CurrentBundlesCachePath,\n                Settings.CurrentUpdateInfoPath,\n                Settings.UpdateInfoPath\n            };\n\n"
+      }
+    ]
+  },
+  {
+    "id": "osx-xasset-buildversions-dirs",
+    "relativePath": "Assets/3rdPlugins/xasset/Editor/Build/Task/BuildVersions.cs",
+    "rules": [
+      {
+        "find": "            var file = version.GetFilename();\n            var path = Settings.GetCachePath(file);\n            File.WriteAllText(path, json);\n            // save version\n",
+        "replace": "            var file = version.GetFilename();\n            var path = Settings.GetCachePath(file);\n            Utility.CreateDirectoryIfNecessary(path);\n            File.WriteAllText(path, json);\n            // save version\n"
+      },
+      {
+        "find": "            group.file = group.GetFilename();\n            var savePath = Settings.GetDataPath(group.file);\n            info.CopyTo(savePath, true);\n\n",
+        "replace": "            group.file = group.GetFilename();\n            var savePath = Settings.GetDataPath(group.file);\n            Utility.CreateDirectoryIfNecessary(savePath);\n            info.CopyTo(savePath, true);\n\n"
+      },
+      {
+        "find": "            if (!File.Exists(currentVersionPath))\n            {\n                File.Copy(savePath, currentVersionPath, true);\n            }\n",
+        "replace": "            if (!File.Exists(currentVersionPath))\n            {\n                Utility.CreateDirectoryIfNecessary(currentVersionPath);\n                File.Copy(savePath, currentVersionPath, true);\n            }\n"
+      }
+    ]
+  },
+  {
+    "id": "osx-shader-variant-collector-dirs",
+    "relativePath": "Assets/Editor/perform_build/EngineShaderVariantCollector.cs",
+    "rules": [
+      {
+        "find": "            var path = Settings.GetBuildLogPath(\"resource_materials.txt\");\n            path = Path.GetFullPath(path);\n            Debug.Log($\"[EngineShaderVariantCollector] Output Material List -> {path}\");\n            _export_resource_list(materials, path);\n",
+        "replace": "            var path = Settings.GetBuildLogPath(\"resource_materials.txt\");\n            path = Path.GetFullPath(path);\n            var build_log_dir = Path.GetDirectoryName(path);\n            if (!string.IsNullOrEmpty(build_log_dir))\n            {\n                Directory.CreateDirectory(build_log_dir);\n            }\n            Debug.Log($\"[EngineShaderVariantCollector] Output Material List -> {path}\");\n            _export_resource_list(materials, path);\n"
+      },
+      {
+        "find": "            }\n\n            using var writer = new StreamWriter(output_path, false, UTF8EncodingUtils.C_NO_BOM);\n            foreach (var asset_path in asset_paths)\n",
+        "replace": "            }\n\n            var dir = Path.GetDirectoryName(output_path);\n            if (!string.IsNullOrEmpty(dir))\n            {\n                Directory.CreateDirectory(dir);\n            }\n            using var writer = new StreamWriter(output_path, false, UTF8EncodingUtils.C_NO_BOM);\n            foreach (var asset_path in asset_paths)\n"
+      },
+      {
+        "find": "            if (variants.Count == 0)\n            {\n                return;\n            }\n\n            using var writer = new StreamWriter(output_path, false, UTF8EncodingUtils.C_NO_BOM);\n            foreach (var variant in variants)\n            {\n                writer.WriteLine(variant);\n            }\n",
+        "replace": "            if (variants.Count == 0)\n            {\n                return;\n            }\n\n            var dir = Path.GetDirectoryName(output_path);\n            if (!string.IsNullOrEmpty(dir))\n            {\n                Directory.CreateDirectory(dir);\n            }\n            using var writer = new StreamWriter(output_path, false, UTF8EncodingUtils.C_NO_BOM);\n            foreach (var variant in variants)\n            {\n                writer.WriteLine(variant);\n            }\n"
+      },
+      {
+        "find": "            if (variants == null || string.IsNullOrWhiteSpace(output_path))\n            {\n                return;\n            }\n\n            using var writer = new StreamWriter(output_path, false, UTF8EncodingUtils.C_NO_BOM);\n            foreach (var variant in variants)\n            {\n                writer.WriteLine(variant);\n            }\n",
+        "replace": "            if (variants == null || string.IsNullOrWhiteSpace(output_path))\n            {\n                return;\n            }\n\n            var dir = Path.GetDirectoryName(output_path);\n            if (!string.IsNullOrEmpty(dir))\n            {\n                Directory.CreateDirectory(dir);\n            }\n            using var writer = new StreamWriter(output_path, false, UTF8EncodingUtils.C_NO_BOM);\n            foreach (var variant in variants)\n            {\n                writer.WriteLine(variant);\n            }\n"
+      },
+      {
+        "find": "        private static void _write_warmup_manifest(string manifest_path, List<string> svc_paths)\n        {\n            File.WriteAllLines(manifest_path, svc_paths);\n            AssetDatabase.ImportAsset(manifest_path);\n",
+        "replace": "        private static void _write_warmup_manifest(string manifest_path, List<string> svc_paths)\n        {\n            var dir = Path.GetDirectoryName(manifest_path);\n            if (!string.IsNullOrEmpty(dir))\n            {\n                Directory.CreateDirectory(dir);\n            }\n            File.WriteAllLines(manifest_path, svc_paths);\n            AssetDatabase.ImportAsset(manifest_path);\n"
+      },
+      {
+        "find": "            try\n            {\n                URPShaderVariantAssetBuilder.Instance.Report(new URPShaderVariantAssetBuilder.ReportOptions\n                {\n",
+        "replace": "            try\n            {\n                var stat_dir = Path.GetDirectoryName(stat_path);\n                if (!string.IsNullOrEmpty(stat_dir))\n                {\n                    Directory.CreateDirectory(stat_dir);\n                }\n                URPShaderVariantAssetBuilder.Instance.Report(new URPShaderVariantAssetBuilder.ReportOptions\n                {\n"
+      }
+    ]
+  },
+  {
+    "id": "osx-build-option-construct",
+    "relativePath": "Assets/Editor/perform_build/BuildOptionConstruct.cs",
+    "rules": [
+      {
+        "find": "        pc = 0,\n        android = 1,\n        ios = 2\n    }\n\n",
+        "replace": "        pc = 0,\n        android = 1,\n        ios = 2,\n        osx = 3\n    }\n\n"
+      },
+      {
+        "find": "        }\n\n        public static BuildOptions GetPCBuildOptions(E_BUILD_TYPE type)\n        {\n            BuildOptions option = BuildOptions.CleanBuildCache;\n            switch (type)\n            {\n",
+        "replace": "        }\n\n        public static BuildOptions GetPCBuildOptions(E_BUILD_TYPE type, bool cleanBuildCache = true)\n        {\n            BuildOptions option = cleanBuildCache ? BuildOptions.CleanBuildCache : BuildOptions.None;\n            switch (type)\n            {\n"
+      }
+    ]
+  },
+  {
+    "id": "osx-check-only-builder",
+    "relativePath": "Assets/Editor/perform_build/CheckOnlyBuilder.cs",
+    "rules": [
+      {
+        "find": "            {\n                RunItem(\"配置表数据(ExcelConfig)\", true, CheckExcelConfig),\n                RunItem(\"Player脚本编译(StandaloneWindows64)\", true, messages => CheckPlayerScripts(buildType, messages)),\n                //RunItem(\"属性协议门禁(AttrGates)\", true, CheckAttrGates),\n                RunItem(\"Layer一致性(E_LAYER_MASK)\", true, CheckLayerMask),\n",
+        "replace": "            {\n                RunItem(\"配置表数据(ExcelConfig)\", true, CheckExcelConfig),\n                RunItem($\"Player脚本编译({GetCheckTarget()})\", true, messages => CheckPlayerScripts(buildType, messages)),\n                //RunItem(\"属性协议门禁(AttrGates)\", true, CheckAttrGates),\n                RunItem(\"Layer一致性(E_LAYER_MASK)\", true, CheckLayerMask),\n"
+      },
+      {
+        "find": "        }\n\n        /// <summary>\n        /// 按真机出包模式编译 Player 脚本（目标 StandaloneWindows64，宏取当前 Standalone PlayerSettings）。\n        /// 不清理 Library/Bee，以利用增量编译缓存。\n        /// </summary>\n",
+        "replace": "        }\n\n        private static BuildTarget GetCheckTarget()\n        {\n            return EditorUserBuildSettings.activeBuildTarget == BuildTarget.StandaloneOSX\n                ? BuildTarget.StandaloneOSX\n                : BuildTarget.StandaloneWindows64;\n        }\n\n        /// <summary>\n        /// 按真机出包模式编译 Player 脚本（StandaloneWindows64 或 StandaloneOSX，宏取当前 Standalone PlayerSettings）。\n        /// 不清理 Library/Bee，以利用增量编译缓存。\n        /// </summary>\n"
+      },
+      {
+        "find": "            {\n                group = BuildTargetGroup.Standalone,\n                target = BuildTarget.StandaloneWindows64,\n                options = GetScriptCompilationOptions(buildType),\n            };\n",
+        "replace": "            {\n                group = BuildTargetGroup.Standalone,\n                target = GetCheckTarget(),\n                options = GetScriptCompilationOptions(buildType),\n            };\n"
+      }
+    ]
+  },
+  {
+    "id": "osx-manual-builder",
+    "relativePath": "Assets/Editor/perform_build/ManualBuilder.cs",
+    "rules": [
+      {
+        "find": "                // CopyBundlesToStreamingAssets(_app_name);\n            }\n            else if (EditorUserBuildSettings.activeBuildTarget == BuildTarget.Android)\n            {\n",
+        "replace": "                // CopyBundlesToStreamingAssets(_app_name);\n            }\n            else if (EditorUserBuildSettings.activeBuildTarget == BuildTarget.StandaloneOSX)\n            {\n                PerformBuilder.BuildAppWithPC(_build_type, _updatable, _app_name, cleanBuildCache: false, perform_type: E_PERFORM_TYPE.osx);\n            }\n            else if (EditorUserBuildSettings.activeBuildTarget == BuildTarget.Android)\n            {\n"
+      },
+      {
+        "find": "            changelist = 0;\n            var workspace_root = Path.GetFullPath(Path.Combine(Application.dataPath, \"..\", \"..\")).Replace('\\\\', '/');\n            var succeeded = CmdUtils.RunCapture($\"p4 -ztag changes -m1 \\\"{workspace_root}/...#have\\\"\", out var stdout, out var stderr, show_error: false);\n            if (!succeeded)\n            {\n                error = string.IsNullOrWhiteSpace(stderr) ? \"无法查询当前 P4 工作区。\" : stderr.Trim();\n                return false;\n            }\n\n            var records = P4TagParser.ParseRecords(stdout);\n            var changelist_text = records.Count > 0 ? P4TagParser.GetValue(records[0], \"change\") : string.Empty;\n            if (!int.TryParse(changelist_text, NumberStyles.None, CultureInfo.InvariantCulture, out changelist) || changelist <= 0)\n            {\n                error = $\"当前 P4 工作区 changelist 无效：{changelist_text}\";\n                return false;\n            }\n\n            error = string.Empty;\n            return true;\n        }\n\n",
+        "replace": "            changelist = 0;\n            var workspace_root = Path.GetFullPath(Path.Combine(Application.dataPath, \"..\", \"..\")).Replace('\\\\', '/');\n            var p4_root = workspace_root;\n\n            if (Application.platform == RuntimePlatform.OSXEditor)\n            {\n                var dev_link = Path.Combine(workspace_root, \"client\", \"dev\");\n                if (CmdUtils.RunCapture($\"readlink \\\"{dev_link}\\\"\", out var target_path, out _, show_error: false)\n                    && !string.IsNullOrWhiteSpace(target_path))\n                {\n                    var resolved = Path.GetFullPath(Path.Combine(target_path.Trim(), \"..\", \"..\")).Replace('\\\\', '/');\n                    if (Directory.Exists(resolved))\n                    {\n                        p4_root = resolved;\n                    }\n                }\n            }\n\n            var cmd = p4_root == workspace_root\n                ? $\"p4 -ztag changes -m1 \\\"{p4_root}/...#have\\\"\"\n                : $\"p4 -d \\\"{p4_root}\\\" -ztag changes -m1 \\\"{p4_root}/...#have\\\"\";\n\n            var succeeded = CmdUtils.RunCapture(cmd, out var stdout, out var stderr, show_error: false);\n            if (succeeded)\n            {\n                var records = P4TagParser.ParseRecords(stdout);\n                var changelist_text = records.Count > 0 ? P4TagParser.GetValue(records[0], \"change\") : string.Empty;\n                if (int.TryParse(changelist_text, NumberStyles.None, CultureInfo.InvariantCulture, out changelist) && changelist > 0)\n                {\n                    error = string.Empty;\n                    return true;\n                }\n            }\n\n            if (Application.platform == RuntimePlatform.OSXEditor)\n            {\n                var settings_version = Settings.GetDefaultSettings()?.externBuildInfo.vcsAssetsVersion ?? 0;\n                if (settings_version > 0)\n                {\n                    changelist = settings_version;\n                    Log.Warn(LogTags.None, C_LOG_TAG + $\"P4 changelist 查询不可用，OSX 本地回退使用 Settings.vcsAssetsVersion={changelist}\");\n                    error = string.Empty;\n                    return true;\n                }\n\n                var env_version = Environment.GetEnvironmentVariable(\"XYY_VCS_VERSION\");\n                if (int.TryParse(env_version, NumberStyles.None, CultureInfo.InvariantCulture, out changelist) && changelist > 0)\n                {\n                    Log.Warn(LogTags.None, C_LOG_TAG + $\"P4 changelist 查询不可用，OSX 本地回退使用 XYY_VCS_VERSION={changelist}\");\n                    error = string.Empty;\n                    return true;\n                }\n\n                changelist = 1;\n                Log.Warn(LogTags.None, C_LOG_TAG + $\"P4 changelist 查询不可用（{stderr?.Trim()}），OSX 本地回退使用 changelist=1\");\n                error = string.Empty;\n                return true;\n            }\n\n            error = !succeeded\n                ? (string.IsNullOrWhiteSpace(stderr) ? \"无法查询当前 P4 工作区。\" : stderr.Trim())\n                : \"当前 P4 工作区 changelist 无效\";\n            return false;\n        }\n\n"
+      },
+      {
+        "find": "                Directory.CreateDirectory(folder);\n            }\n            \n            FileUtil.CopyFileOrDirectory(version_path, I_ServerList.C_IN_PACKAGE_SERVER_VERSION_PATH);\n            AssetDatabase.Refresh();\n        }\n",
+        "replace": "                Directory.CreateDirectory(folder);\n            }\n\n            var dst = I_ServerList.C_IN_PACKAGE_SERVER_VERSION_PATH;\n            if (File.Exists(dst))\n            {\n                var attrs = File.GetAttributes(dst);\n                if ((attrs & FileAttributes.ReadOnly) != 0)\n                {\n                    File.SetAttributes(dst, attrs & ~FileAttributes.ReadOnly);\n                }\n            }\n\n            File.Copy(version_path, dst, true);\n            var dstAttrs = File.GetAttributes(dst);\n            if ((dstAttrs & FileAttributes.ReadOnly) != 0)\n            {\n                File.SetAttributes(dst, dstAttrs & ~FileAttributes.ReadOnly);\n            }\n            AssetDatabase.Refresh();\n        }\n"
+      }
+    ]
+  },
+  {
+    "id": "osx-perform-build-window",
+    "relativePath": "Assets/Editor/perform_build/PerformBuildWindow.cs",
+    "rules": [
+      {
+        "find": "                {\n                    perform_type = E_PERFORM_TYPE.pc;\n                    break;\n                }\n",
+        "replace": "                {\n                    perform_type = E_PERFORM_TYPE.pc;\n                    break;\n                }\n                case BuildTarget.StandaloneOSX:\n                {\n                    perform_type = E_PERFORM_TYPE.osx;\n                    break;\n                }\n"
+      },
+      {
+        "find": "                case BuildTarget.StandaloneWindows:\n                case BuildTarget.StandaloneWindows64:\n                case BuildTarget.StandaloneLinux64:\n                {\n",
+        "replace": "                case BuildTarget.StandaloneWindows:\n                case BuildTarget.StandaloneWindows64:\n                case BuildTarget.StandaloneOSX:\n                case BuildTarget.StandaloneLinux64:\n                {\n"
+      }
+    ]
+  },
+  {
+    "id": "osx-perform-builder",
+    "relativePath": "Assets/Editor/perform_build/PerformBuilder.cs",
+    "rules": [
+      {
+        "find": "using UnityEditor.Compilation;\nusing UnityEngine;\nusing xasset;\nusing xasset.editor;\n",
+        "replace": "using UnityEditor.Compilation;\nusing UnityEngine;\nusing UnityEngine.Rendering;\nusing xasset;\nusing xasset.editor;\n"
+      },
+      {
+        "find": "            build_app_param_map.TryGetValue(\"build_app_name\", out var build_app_name);\n\n            string[] macros_array = null;\n            build_app_param_map.TryGetValue(\"build_macros\", out var build_macros_str);\n",
+        "replace": "            build_app_param_map.TryGetValue(\"build_app_name\", out var build_app_name);\n\n            bool isOsxTarget = IsOsxStandaloneTarget(perform_type);\n            if (isOsxTarget)\n            {\n                EditorUserBuildSettings.selectedBuildTargetGroup = BuildTargetGroup.Standalone;\n                if (EditorUserBuildSettings.activeBuildTarget != BuildTarget.StandaloneOSX)\n                {\n                    EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.Standalone, BuildTarget.StandaloneOSX);\n                }\n\n                var appId = PlayerSettings.GetApplicationIdentifier(NamedBuildTarget.Standalone);\n                if (string.IsNullOrEmpty(appId) || appId.EndsWith(\".\"))\n                {\n                    PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Standalone, \"com.tencent.xyy\");\n                    Logger.I(\"[Build app]修复 Standalone applicationIdentifier -> com.tencent.xyy\");\n                }\n            }\n\n            string[] macros_array = null;\n            build_app_param_map.TryGetValue(\"build_macros\", out var build_macros_str);\n"
+      },
+      {
+        "find": "            }\n\n            build_app_param_map.TryGetValue(\"build_abi\", out var build_abi);\n            _set_build_abi(build_abi, perform_type);\n",
+        "replace": "            }\n\n            if (isOsxTarget)\n            {\n                bundle_macro._remove_marco_list(NamedBuildTarget.Standalone, GCLOUD_MSDK_WINDOWS);\n            }\n\n            build_app_param_map.TryGetValue(\"build_abi\", out var build_abi);\n            _set_build_abi(build_abi, perform_type);\n"
+      },
+      {
+        "find": "            build_app_param_map.TryGetValue(\"is_build_full_package\", out var is_build_full_package_str);\n            var is_build_full_package = BuildParameter.TransformBoolParam(is_build_full_package_str, false);\n\n            build_app_param_map.TryGetValue(\"player_update_url\", out var player_update_url);\n",
+        "replace": "            build_app_param_map.TryGetValue(\"is_build_full_package\", out var is_build_full_package_str);\n            var is_build_full_package = BuildParameter.TransformBoolParam(is_build_full_package_str, false);\n\n            build_app_param_map.TryGetValue(\"clean_build_cache\", out var clean_build_cache_str);\n            var clean_build_cache = BuildParameter.TransformBoolParam(clean_build_cache_str, !isOsxTarget);\n\n            build_app_param_map.TryGetValue(\"build_bundles\", out var build_bundles_str);\n            var should_build_bundles = BuildParameter.TransformBoolParam(build_bundles_str, isOsxTarget && !updatable);\n\n            build_app_param_map.TryGetValue(\"player_update_url\", out var player_update_url);\n"
+      },
+      {
+        "find": "                        Logger.W(\"[Build app]check_only 模式跳过 HybridCLRBuildCommand.GenerateAll.\");\n                    }\n                    else\n                    {\n",
+        "replace": "                        Logger.W(\"[Build app]check_only 模式跳过 HybridCLRBuildCommand.GenerateAll.\");\n                    }\n                    else if (should_build_bundles)\n                    {\n                        // Builder.BuildBundles() 内部 BundleBuilder.Preprocess 会调用 HybridCLRBuildCommand.GenerateAll()\n                        CheckEnviroment(true, false);\n                    }\n                    else\n                    {\n"
+      },
+      {
+        "find": "            }\n\n            var build_player_version = Builder.BuildPlayerUpdateInfo(!is_build_full_package);\n            if (!string.IsNullOrEmpty(build_player_version))\n",
+        "replace": "            }\n\n            ManualBuilder.CopyServerVersionsToAssets();\n\n            if (should_build_bundles)\n            {\n                settings.updatable = updatable;\n                if (updatable)\n                {\n                    settings.playmode = Playmode.StartWithRealtimeUpdate;\n                    settings.playerAssetsSplitMode = PlayerAssetsSplitMode.IncludeInstallTimeAssetsOnly;\n                }\n                else\n                {\n                    settings.playerAssetsSplitMode = PlayerAssetsSplitMode.IncludeAllAssets;\n                }\n                settings.packPlayerAssets = false;\n                EditorUtility.SetDirty(settings);\n                AssetDatabase.SaveAssets();\n\n                if (!Builder.BuildBundles())\n                {\n                    exit_build(false, \"Build bundles fail.\");\n                    return;\n                }\n\n                Builder.BuildPlayerAssets();\n            }\n\n            var build_player_version = Builder.BuildPlayerUpdateInfo(!is_build_full_package);\n            if (!string.IsNullOrEmpty(build_player_version))\n"
+      },
+      {
+        "find": "                Logger.I($\"[Build app]abi:{currentAbi},version:{PlayerSettings.bundleVersion}\");\n\n                Builder.BuildAllUpdatePlayerAssets(); //早鸟包的player资源\n                var build_app_result = false;\n                switch (perform_type)\n                {\n                    case E_PERFORM_TYPE.pc:\n                    {\n                        build_app_result = BuildAppWithPC(build_app_type, updatable, build_app_name);\n                        break;\n                    }\n",
+        "replace": "                Logger.I($\"[Build app]abi:{currentAbi},version:{PlayerSettings.bundleVersion}\");\n\n                if (!should_build_bundles)\n                {\n                    Builder.BuildAllUpdatePlayerAssets(); //早鸟包的player资源\n                }\n                var build_app_result = false;\n                switch (perform_type)\n                {\n                    case E_PERFORM_TYPE.pc:\n                    case E_PERFORM_TYPE.osx:\n                    {\n                        build_app_result = BuildAppWithPC(build_app_type, updatable, build_app_name, clean_build_cache, perform_type);\n                        break;\n                    }\n"
+      },
+      {
+        "find": "        }\n\n        private static void _set_build_abi(string abi_param, E_PERFORM_TYPE perform_type)\n        {\n",
+        "replace": "        }\n\n        private static bool IsOsxStandaloneTarget(E_PERFORM_TYPE perform_type)\n        {\n            return perform_type == E_PERFORM_TYPE.osx\n                || EditorUserBuildSettings.activeBuildTarget == BuildTarget.StandaloneOSX;\n        }\n\n        private static void _set_build_abi(string abi_param, E_PERFORM_TYPE perform_type)\n        {\n"
+      },
+      {
+        "find": "            }\n\n            var abi_set = new HashSet<string>(abi_array);\n            switch (perform_type)\n            {\n                case E_PERFORM_TYPE.pc:\n                {\n                    if (abi_set.Contains(\"x86_64\"))\n                    {\n                        PlayerSettings.SetArchitecture(BuildTargetGroup.Standalone, 2); // x86_64\n                    }\n                    else if (abi_set.Contains(\"x86\"))\n                    {\n                        PlayerSettings.SetArchitecture(BuildTargetGroup.Standalone, 1); // x86\n                    }\n\n",
+        "replace": "            }\n\n            var abi_set = new HashSet<string>(abi_array, StringComparer.OrdinalIgnoreCase);\n            switch (perform_type)\n            {\n                case E_PERFORM_TYPE.pc:\n                case E_PERFORM_TYPE.osx:\n                {\n                    if (IsOsxStandaloneTarget(perform_type))\n                    {\n                        bool hasArm64 = abi_set.Contains(\"arm64\");\n                        bool hasX64 = abi_set.Contains(\"x86_64\") || abi_set.Contains(\"x64\");\n                        int arch = 1; // OSArchitecture.ARM64\n                        if (abi_set.Contains(\"universal\") || abi_set.Contains(\"x64arm64\") || (hasArm64 && hasX64))\n                        {\n                            arch = 2; // OSArchitecture.x64ARM64\n                        }\n                        else if (hasX64)\n                        {\n                            arch = 0; // OSArchitecture.x64\n                        }\n                        else if (hasArm64)\n                        {\n                            arch = 1; // OSArchitecture.ARM64\n                        }\n\n                        PlayerSettings.SetArchitecture(BuildTargetGroup.Standalone, arch);\n#if UNITY_EDITOR_OSX\n                        UnityEditor.OSXStandalone.UserBuildSettings.architecture = (UnityEditor.Build.OSArchitecture)arch;\n                        UnityEditor.OSXStandalone.UserBuildSettings.createXcodeProject = false;\n#endif\n                        Logger.I($\"[Build app]Set StandaloneOSX architecture={((UnityEditor.Build.OSArchitecture)arch)} ({arch}), createXcodeProject=false\");\n                    }\n                    else\n                    {\n                        if (abi_set.Contains(\"x86_64\"))\n                        {\n                            PlayerSettings.SetArchitecture(BuildTargetGroup.Standalone, 2); // x86_64\n                        }\n                        else if (abi_set.Contains(\"x86\"))\n                        {\n                            PlayerSettings.SetArchitecture(BuildTargetGroup.Standalone, 1); // x86\n                        }\n                    }\n\n"
+      },
+      {
+        "find": "        public static bool BuildAppWithPC(E_BUILD_TYPE build_type, bool updatable, string build_app_name)\n        {\n            var project_path = Path.GetDirectoryName(Application.dataPath);\n            if (string.IsNullOrEmpty(project_path))\n",
+        "replace": "        public static bool BuildAppWithPC(E_BUILD_TYPE build_type, bool updatable, string build_app_name)\n        {\n            return BuildAppWithPC(build_type, updatable, build_app_name, cleanBuildCache: !IsOsxStandaloneTarget(E_PERFORM_TYPE.pc), perform_type: E_PERFORM_TYPE.pc);\n        }\n\n        public static bool BuildAppWithPC(E_BUILD_TYPE build_type, bool updatable, string build_app_name, bool cleanBuildCache, E_PERFORM_TYPE perform_type = E_PERFORM_TYPE.pc)\n        {\n            var project_path = Path.GetDirectoryName(Application.dataPath);\n            if (string.IsNullOrEmpty(project_path))\n"
+      },
+      {
+        "find": "            }\n\n            if (!_prepare_pc_build_environment(updatable, out var scenes))\n            {\n                return false;\n",
+        "replace": "            }\n\n            bool isOsx = IsOsxStandaloneTarget(perform_type);\n            if (!_prepare_pc_build_environment(updatable, out var scenes, isOsx))\n            {\n                return false;\n"
+      },
+      {
+        "find": "\n            var result = false;\n            var exe_file_path = Path.Combine(Settings.BuildPlayersPath, build_app_name, \"summer_pc.exe\");\n            Utility.CreateDirectoryIfNecessary(exe_file_path);\n\n            Logger.I(\"Save and refresh assets before build\");\n",
+        "replace": "\n            var result = false;\n            var target = isOsx ? BuildTarget.StandaloneOSX : BuildTarget.StandaloneWindows64;\n            var output_file_path = isOsx\n                ? Path.Combine(Settings.BuildPlayersPath, build_app_name.EndsWith(\".app\", StringComparison.OrdinalIgnoreCase) ? build_app_name : $\"{build_app_name}.app\")\n                : Path.Combine(Settings.BuildPlayersPath, build_app_name, \"summer_pc.exe\");\n            Utility.CreateDirectoryIfNecessary(output_file_path);\n\n            Logger.I(\"Save and refresh assets before build\");\n"
+      },
+      {
+        "find": "            AssetDatabase.Refresh();\n\n            var op = new BuildPlayerOptions\n            {\n                scenes = scenes,\n                targetGroup = BuildTargetGroup.Standalone,\n                target = BuildTarget.StandaloneWindows64,\n                options = BuildOptionConstruct.GetPCBuildOptions(build_type),\n                locationPathName = exe_file_path\n            };\n\n            var report = BuildPipeline.BuildPlayer(op);\n            switch (report.summary.result)\n            {\n",
+        "replace": "            AssetDatabase.Refresh();\n\n#if UNITY_EDITOR_OSX\n            if (isOsx)\n            {\n                UnityEditor.OSXStandalone.UserBuildSettings.createXcodeProject = false;\n            }\n#endif\n\n            RenderPipelineAsset savedRenderPipeline = null;\n            int savedVideoShadersMode = -1;\n            GraphicsSettings graphicsSettingsAsset = null;\n            if (isOsx)\n            {\n                FixMacHybridCLRStrictAliasing(project_path);\n\n                // 对齐官方 CI project_setting_tool.py：BuildPlayer 前清空 m_CustomRenderPipeline，\n                // 避免把 Editor/Debug 布局的 urp.asset 烘进无 TypeTree 的 globalgamemanagers.assets；\n                // 同时强制开启 m_VideoShadersIncludeMode=2 (Always)，避免 macOS AVFoundation 报 Video shaders not found。\n                savedRenderPipeline = GraphicsSettings.defaultRenderPipeline;\n                if (savedRenderPipeline != null)\n                {\n                    GraphicsSettings.defaultRenderPipeline = null;\n                    Logger.I(\"[Build app][OSX]已临时清空 GraphicsSettings.defaultRenderPipeline（运行时由 SetURPSettings 从 AB 加载）\");\n                }\n                graphicsSettingsAsset = AssetDatabase.LoadAssetAtPath<GraphicsSettings>(\"ProjectSettings/GraphicsSettings.asset\");\n                if (graphicsSettingsAsset != null)\n                {\n                    var gso = new SerializedObject(graphicsSettingsAsset);\n                    var videoModeProp = gso.FindProperty(\"m_VideoShadersIncludeMode\");\n                    if (videoModeProp != null && videoModeProp.intValue != 2)\n                    {\n                        savedVideoShadersMode = videoModeProp.intValue;\n                        videoModeProp.intValue = 2;\n                        gso.ApplyModifiedPropertiesWithoutUndo();\n                        Logger.I(\"[Build app][OSX]已临时设置 GraphicsSettings.m_VideoShadersIncludeMode=2 (Always)\");\n                    }\n                }\n                if (savedRenderPipeline != null || savedVideoShadersMode >= 0)\n                {\n                    AssetDatabase.SaveAssets();\n                }\n            }\n\n            var op = new BuildPlayerOptions\n            {\n                scenes = scenes,\n                targetGroup = BuildTargetGroup.Standalone,\n                target = target,\n                options = BuildOptionConstruct.GetPCBuildOptions(build_type, cleanBuildCache),\n                locationPathName = output_file_path\n            };\n\n            BuildReport report;\n            try\n            {\n                report = BuildPipeline.BuildPlayer(op);\n            }\n            finally\n            {\n                if (isOsx)\n                {\n                    bool needSave = false;\n                    if (savedRenderPipeline != null)\n                    {\n                        GraphicsSettings.defaultRenderPipeline = savedRenderPipeline;\n                        needSave = true;\n                    }\n                    if (savedVideoShadersMode >= 0 && graphicsSettingsAsset != null)\n                    {\n                        var gso = new SerializedObject(graphicsSettingsAsset);\n                        var videoModeProp = gso.FindProperty(\"m_VideoShadersIncludeMode\");\n                        if (videoModeProp != null)\n                        {\n                            videoModeProp.intValue = savedVideoShadersMode;\n                            gso.ApplyModifiedPropertiesWithoutUndo();\n                            needSave = true;\n                        }\n                    }\n                    if (needSave)\n                    {\n                        AssetDatabase.SaveAssets();\n                    }\n                }\n            }\n            switch (report.summary.result)\n            {\n"
+      },
+      {
+        "find": "            }\n\n            Logger.I($\"[Build app]Build app with pc.result={result},exe_file_path={exe_file_path}\");\n            return result;\n        }\n",
+        "replace": "            }\n\n            Logger.I($\"[Build app]Build app with pc.result={result},target={target},output_file_path={output_file_path}\");\n            return result;\n        }\n"
+      },
+      {
+        "find": "        /// 正式出包与 check_only 共用，保证 check_only 编译时的宏与真机出包一致。\n        /// </summary>\n        private static bool _prepare_pc_build_environment(bool updatable, out string[] scenes)\n        {\n            scenes = _get_build_scenes(updatable);\n",
+        "replace": "        /// 正式出包与 check_only 共用，保证 check_only 编译时的宏与真机出包一致。\n        /// </summary>\n        private static bool _prepare_pc_build_environment(bool updatable, out string[] scenes, bool isOsx = false)\n        {\n            scenes = _get_build_scenes(updatable);\n"
+      },
+      {
+        "find": "            CheckEnviroment(SettingsUtil.Enable, false);\n\n            // 强制开启Copy PDB Files, 保留调试符号\n            EditorUserBuildSettings.SetPlatformSettings(\"Standalone\", \"CopyPDBFiles\", \"true\");\n\n            PlayerSettings.SetArchitecture(BuildTargetGroup.Standalone, 1);\n            return true;\n        }\n",
+        "replace": "            CheckEnviroment(SettingsUtil.Enable, false);\n\n            if (!isOsx)\n            {\n                // 强制开启Copy PDB Files, 保留调试符号\n                EditorUserBuildSettings.SetPlatformSettings(\"Standalone\", \"CopyPDBFiles\", \"true\");\n                PlayerSettings.SetArchitecture(BuildTargetGroup.Standalone, 1);\n            }\n            return true;\n        }\n"
+      },
+      {
+        "find": "        private static void RunCheckOnly(E_PERFORM_TYPE perform_type, E_BUILD_TYPE build_type, bool updatable)\n        {\n            if (perform_type != E_PERFORM_TYPE.pc)\n            {\n                exit_build(false, $\"[CheckOnly]package_type=check_only 目前只支持 PC 平台, perform_type={perform_type}\");\n                return;\n            }\n\n            if (!_prepare_pc_build_environment(updatable, out _))\n            {\n                exit_build(false, \"[CheckOnly]准备 PC 出包环境失败\");\n                return;\n            }\n",
+        "replace": "        private static void RunCheckOnly(E_PERFORM_TYPE perform_type, E_BUILD_TYPE build_type, bool updatable)\n        {\n            if (perform_type != E_PERFORM_TYPE.pc && perform_type != E_PERFORM_TYPE.osx)\n            {\n                exit_build(false, $\"[CheckOnly]package_type=check_only 目前只支持 PC/OSX 平台, perform_type={perform_type}\");\n                return;\n            }\n\n            if (!_prepare_pc_build_environment(updatable, out _, IsOsxStandaloneTarget(perform_type)))\n            {\n                exit_build(false, \"[CheckOnly]准备 PC/OSX 出包环境失败\");\n                return;\n            }\n"
+      },
+      {
+        "find": "        public static void CheckEnviroment(bool enable_hybridclr, bool refresh = true)\n        {\n            if (enable_hybridclr)\n            {\n",
+        "replace": "        public static void CheckEnviroment(bool enable_hybridclr, bool refresh = true)\n        {\n            bool isOsx = EditorUserBuildSettings.activeBuildTarget == BuildTarget.StandaloneOSX;\n            if (enable_hybridclr)\n            {\n"
+      },
+      {
+        "find": "                Logger.I(\"代码热更新启用，切换成 IL2CPP && .NET Framework.\");\n\n                if (HybridCLRBuildCommand.DebugMode)\n                {\n                    bundle_macro._remove_marco_list(NamedBuildTarget.Standalone, C_HYBRIDCLR);\n                    bundle_macro._add_macro_list(NamedBuildTarget.Standalone, C_HYBRIDCLR_DEBUG, GCLOUD_MSDK_WINDOWS);\n                }\n                else\n                {\n                    bundle_macro._remove_marco_list(NamedBuildTarget.Standalone, C_HYBRIDCLR_DEBUG);\n                    bundle_macro._add_macro_list(NamedBuildTarget.Standalone, C_HYBRIDCLR, GCLOUD_MSDK_WINDOWS);\n                }\n            }\n",
+        "replace": "                Logger.I(\"代码热更新启用，切换成 IL2CPP && .NET Framework.\");\n\n                if (isOsx)\n                {\n                    bundle_macro._remove_marco_list(NamedBuildTarget.Standalone, GCLOUD_MSDK_WINDOWS);\n                    EnsureMacHybridCLRHotUpdateSettings();\n                    EnsureMacUsageDescriptions();\n                }\n\n                if (HybridCLRBuildCommand.DebugMode)\n                {\n                    bundle_macro._remove_marco_list(NamedBuildTarget.Standalone, C_HYBRIDCLR);\n                    if (isOsx)\n                        bundle_macro._add_macro_list(NamedBuildTarget.Standalone, C_HYBRIDCLR_DEBUG);\n                    else\n                        bundle_macro._add_macro_list(NamedBuildTarget.Standalone, C_HYBRIDCLR_DEBUG, GCLOUD_MSDK_WINDOWS);\n                }\n                else\n                {\n                    bundle_macro._remove_marco_list(NamedBuildTarget.Standalone, C_HYBRIDCLR_DEBUG);\n                    if (isOsx)\n                        bundle_macro._add_macro_list(NamedBuildTarget.Standalone, C_HYBRIDCLR);\n                    else\n                        bundle_macro._add_macro_list(NamedBuildTarget.Standalone, C_HYBRIDCLR, GCLOUD_MSDK_WINDOWS);\n                }\n            }\n"
+      },
+      {
+        "find": "                AssetDatabase.SaveAssets();\n                AssetDatabase.Refresh();\n            }\n        }\n",
+        "replace": "                AssetDatabase.SaveAssets();\n                AssetDatabase.Refresh();\n            }\n        }\n\n        [MenuItem(\"程序/Mac/修复 StandaloneOSX 包名\", false, 401)]\n        public static void FixMacStandaloneBundleIdentifier()\n        {\n            var appId = PlayerSettings.GetApplicationIdentifier(NamedBuildTarget.Standalone);\n            if (string.IsNullOrEmpty(appId) || appId.EndsWith(\".\"))\n            {\n                PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Standalone, \"com.tencent.xyy\");\n                AssetDatabase.SaveAssets();\n                Logger.I(\"[Build app]已修复 Standalone applicationIdentifier -> com.tencent.xyy\");\n            }\n        }\n\n        [MenuItem(\"程序/Mac/配置 HybridCLR HotUpdateSettings\", false, 402)]\n        public static void ConfigureMacHybridCLRHotUpdateSettings()\n        {\n            var settings = HybridCLRSettings.Instance;\n            settings.hotUpdateAssemblyDefinitions = Array.Empty<UnityEditorInternal.AssemblyDefinitionAsset>();\n            if (settings.hotUpdateAssemblies == null || !settings.hotUpdateAssemblies.Contains(\"Assembly-CSharp\"))\n            {\n                settings.hotUpdateAssemblies = new[] { \"Assembly-CSharp\" };\n            }\n            HybridCLRSettings.Save();\n            Logger.I(\"[Build app]已通过 HybridCLRSettings API 保存: hotUpdateAssemblyDefinitions=[], hotUpdateAssemblies=[Assembly-CSharp]\");\n        }\n\n        private static void EnsureMacHybridCLRHotUpdateSettings()\n        {\n            var settings = HybridCLRSettings.Instance;\n            if ((settings.hotUpdateAssemblyDefinitions != null && settings.hotUpdateAssemblyDefinitions.Length > 0)\n                || settings.hotUpdateAssemblies == null\n                || !settings.hotUpdateAssemblies.Contains(\"Assembly-CSharp\"))\n            {\n                ConfigureMacHybridCLRHotUpdateSettings();\n            }\n        }\n\n        [MenuItem(\"程序/Mac/配置 macOS 隐私权限描述\", false, 403)]\n        public static void ConfigureMacUsageDescriptions()\n        {\n            bool changed = false;\n            if (string.IsNullOrWhiteSpace(PlayerSettings.macOS.microphoneUsageDescription))\n            {\n                PlayerSettings.macOS.microphoneUsageDescription = \"用于游戏内语音与音频功能\";\n                changed = true;\n            }\n            if (string.IsNullOrWhiteSpace(PlayerSettings.macOS.cameraUsageDescription))\n            {\n                PlayerSettings.macOS.cameraUsageDescription = \"申请相机权限\";\n                changed = true;\n            }\n            if (string.IsNullOrWhiteSpace(PlayerSettings.macOS.bluetoothUsageDescription))\n            {\n                PlayerSettings.macOS.bluetoothUsageDescription = \"用于连接蓝牙外设与手柄\";\n                changed = true;\n            }\n            if (changed)\n            {\n                AssetDatabase.SaveAssets();\n                Logger.I(\"[Build app]已配置 PlayerSettings.macOS privacy UsageDescriptions (Microphone/Camera/Bluetooth)\");\n            }\n        }\n\n        private static void EnsureMacUsageDescriptions()\n        {\n            if (string.IsNullOrWhiteSpace(PlayerSettings.macOS.microphoneUsageDescription)\n                || string.IsNullOrWhiteSpace(PlayerSettings.macOS.cameraUsageDescription)\n                || string.IsNullOrWhiteSpace(PlayerSettings.macOS.bluetoothUsageDescription))\n            {\n                ConfigureMacUsageDescriptions();\n            }\n        }\n\n        private static void FixMacHybridCLRStrictAliasing(string projectPath)\n        {\n            // 修复 HybridCLR InterpreterModule.cpp 中 (Il2CppDelegate**)&del 严格别名 UB：\n            // Apple Clang ARM64 -O2 会删掉 del 写栈指令，导致 AOT 调用单播热更委托时读取未初始化栈内存触发 SIGBUS。\n            var candidates = new[]\n            {\n                Path.Combine(projectPath, \"HybridCLRData\", \"LocalIl2CppData-OSXEditor\", \"il2cpp\", \"libil2cpp\", \"hybridclr\", \"interpreter\", \"InterpreterModule.cpp\"),\n                Path.Combine(projectPath, \"HybridCLRData\", \"il2cpp_plus_repo\", \"libil2cpp\", \"hybridclr\", \"interpreter\", \"InterpreterModule.cpp\"),\n            };\n\n            const string oldHead = \"Il2CppMulticastDelegate* del = (Il2CppMulticastDelegate*)__this;\";\n            const string newHead = \"Il2CppMulticastDelegate* del = (Il2CppMulticastDelegate*)__this;\\n\\t\\tIl2CppDelegate* singleDel = (Il2CppDelegate*)__this;\";\n            const string oldCast = \"firstSubDel = (Il2CppDelegate**)&del;\";\n            const string newCast = \"firstSubDel = &singleDel;\";\n\n            foreach (var file in candidates)\n            {\n                if (!File.Exists(file)) continue;\n                var text = File.ReadAllText(file);\n                if (!text.Contains(oldCast)) continue;\n\n                var updated = text.Replace(oldHead, newHead).Replace(oldCast, newCast);\n                if (updated != text)\n                {\n                    File.WriteAllText(file, updated);\n                    Logger.I($\"[Build app][OSX]已自动修复 HybridCLR 严格别名 UB: {file}\");\n                }\n            }\n        }\n"
+      }
+    ]
+  }
+]

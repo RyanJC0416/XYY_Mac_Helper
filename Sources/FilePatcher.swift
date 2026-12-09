@@ -38,6 +38,9 @@ enum AdaptationCatalog {
 
     static let packOrder: [String] = [
         "volumetric_clouds_metal",
+        "ssgi_ssr_metal_nan_guard",
+        "graphics_settings_macos",
+        "osx_standalone_build",
         "bintools_macos",
         "p4_tool_macos",
         "wwise_macos",
@@ -52,6 +55,27 @@ enum AdaptationCatalog {
                 title: "体积云 Metal 着色器",
                 subtitle: "HLSL / Compute 越界与 NaN 保护",
                 icon: "cloud.fill"
+            )
+        case "ssgi_ssr_metal_nan_guard":
+            return PatchPackMeta(
+                packName: packName,
+                title: "SSGI / SSR Metal 防雪花",
+                subtitle: "SSR/SSGI/降噪 Compute 的 NaN/+Inf 与边界清洗",
+                icon: "sparkles"
+            )
+        case "graphics_settings_macos":
+            return PatchPackMeta(
+                packName: packName,
+                title: "画质调试面板 (F2)",
+                subtitle: "macOS F2 入口、设备信息防崩与 NVIDIA 项置灰回退",
+                icon: "slider.horizontal.3"
+            )
+        case "osx_standalone_build":
+            return PatchPackMeta(
+                packName: packName,
+                title: "Mac 原生出包与运行兼容",
+                subtitle: "OSXPlayer 登录握手、URP 序列化防崩、视频解码 Shader 与 xasset 目录修复",
+                icon: "shippingbox.fill"
             )
         case "bintools_macos":
             return PatchPackMeta(
@@ -112,6 +136,18 @@ enum AdaptationCatalog {
         case "dataunion-multivalue": return "Summer.Collections 跨平台兼容"
         case "cutscene-video-macos": return "Cutscene 视频对比 macOS 兼容"
         case "unity-mcp-lifecycle-macos": return "macOS 原生拉起 McpServer.dll（自动查 dotnet + RollForward）"
+        case "osx-conn-login-type": return "补齐 OSXPlayer 登录握手平台映射（防服务端踢断）"
+        case "osx-svo-pathfinder-skip": return "macOS 跳过 Windows 独占 EcoSVO 寻路插件加载"
+        case "osx-xasset-longpath": return "限制 \\\\?\\ 长路径前缀仅在 Windows 生效"
+        case "osx-xasset-platform-abi": return "补齐 StandaloneOSX 的 ARM64/x64 架构 ABI 解析"
+        case "osx-xasset-builder-dirs": return "xasset 构包写文件前自动创建缺失目录"
+        case "osx-xasset-buildversions-dirs": return "xasset BuildVersions 写缓存/归档前自动建目录"
+        case "osx-shader-variant-collector-dirs": return "ShaderVariantCollector 写日志前自动建 BuildLogs 目录"
+        case "osx-build-option-construct": return "新增 E_PERFORM_TYPE.osx 与增量 cleanBuildCache 参数"
+        case "osx-check-only-builder": return "CheckOnly 门禁支持 StandaloneOSX 编译目标"
+        case "osx-manual-builder": return "ManualBuilder 支持 OSX、符号链接 P4 CL 查询与只读覆盖"
+        case "osx-perform-build-window": return "出包窗口识别 StandaloneOSX 平台与输出目录"
+        case "osx-perform-builder": return "OSX 出包全链（ARM64/增量/HybridCLR/隐私描述/URP 防崩/VideoDecode Shader）"
         case "worldvdb-precompute-bounds-guard": return "WorldVDB 预计算越界保护"
         case "worldvdb-core-bounds-guard": return "WorldVDB 采样越界保护"
         case "objectvdb-sky-lockfree-store": return "ObjectVDB 无锁写入修复"
@@ -122,6 +158,12 @@ enum AdaptationCatalog {
         case "wwise-mac-basepath-windows": return "SoundBank 路径回退 Windows 资源"
         case "wwise-mac-build-preprocessor": return "Mac 构建预处理适配"
         case "wwise-proxy-mac-platform": return "Wwise 平台分支兼容"
+        case "graphics-debugger-macos": return "macOS 运行时 F2 画质面板入口与管线延迟初始化兜底"
+        case "graphics-gui-view-macos": return "设备信息/跑分 macOS 安全兜底（防 NotSupportedException）"
+        case "graphics-player-gui-macos": return "NVIDIA DLSS/NR/Reflex/帧生成在 macOS 置灰禁用与自动回退"
+        case "ssr-metal-nan-guard": return "SSR 粗糙度除零、零向量归一化、边缘下溢与历史帧 NaN 清洗"
+        case "ssgi-metal-nan-guard": return "SSGI +Inf/NaN 全链路拦截（防 RgbToHsv 溢出闪白球）"
+        case "diffuse-denoiser-metal-nan-guard": return "SSGI 降噪 sigma 防除零、远景过滤与 R11G11B10f 清洗"
         default: return shortenPath(patch.relativePath, keep: 3)
         }
     }

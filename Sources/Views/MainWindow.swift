@@ -184,9 +184,7 @@ struct WorkbenchWindow: View {
                     .frame(width: 6, height: 6)
             }
         case .launcher:
-            if state.launcherStore.isGameRunning {
-                Circle().fill(Color.green).frame(width: 6, height: 6)
-            }
+            LauncherSidebarBadge(store: state.launcherStore, localBuild: state.launcherStore.localBuild)
         case .renderAdapt:
             if !state.injectSummary.allOK {
                 Circle()
@@ -223,6 +221,20 @@ struct WorkbenchWindow: View {
             RenderAdaptPageView()
         case .settings:
             SettingsPageView()
+        }
+    }
+}
+
+private struct LauncherSidebarBadge: View {
+    @ObservedObject var store: LauncherStore
+    @ObservedObject var localBuild: LocalBuildStore
+
+    var body: some View {
+        if store.isGameRunning
+            || store.isMacAppRunning
+            || store.lanHostRunning
+            || localBuild.isBuilding {
+            Circle().fill(Color.green).frame(width: 6, height: 6)
         }
     }
 }
