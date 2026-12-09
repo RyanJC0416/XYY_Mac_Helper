@@ -12,6 +12,7 @@ struct LocalBuildView: View {
     @State private var showFullLogSheet: Bool = false
     @State private var fullLogContent: String = ""
     @State private var copiedURL: String? = nil
+    @State private var lanPortInput: String = "18080"
 
     var body: some View {
         VStack(spacing: Theme.Metric.gap) {
@@ -45,18 +46,28 @@ struct LocalBuildView: View {
                 )
             }
 
+            if launcherStore.isDeployingLocalApp
+                || launcherStore.lanHostStarting
+                || (launcherStore.isRunningTask && !launcherStore.currentTaskTitle.contains("启动")) {
+                deployOrPublishProgressBanner
+            }
+
             liveStatusCard
 
             HStack(alignment: .top, spacing: Theme.Metric.gap) {
                 VStack(spacing: Theme.Metric.gap) {
-                    buildConfigCard
                     artifactsCard
+                    lanHostDistributionCard
+                    buildConfigCard
                 }
                 .frame(maxWidth: .infinity)
 
                 diskAndCleanupCard
                     .frame(width: 350)
             }
+        }
+        .onAppear {
+            lanPortInput = "\(launcherStore.macHostPort)"
         }
         .alert("确认清空独立 Library 与 HybridCLRData 缓存？", isPresented: $showLibraryCleanConfirm) {
             Button("取消", role: .cancel) {}
@@ -489,33 +500,212 @@ struct LocalBuildView: View {
                 Toggle("构建完成后自动更新并启动本机内网分享服务（LAN Host）", isOn: $store.autoPublishLan)
                     .font(.system(size: 11.5))
                     .toggleStyle(.checkbox)
+            }
+        }
+    }
 
-                if launcherStore.lanHostRunning, !launcherStore.lanHostURLs.isEmpty {
-                    HStack(spacing: 8) {
-                        StatusDot(on: true, size: 6, pulsing: true)
-                        Text("内网分享运行中：\(launcherStore.lanHostURLs[0])")
-                            .font(Theme.monoSmall)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        Button(copiedURL == launcherStore.lanHostURLs[0] ? "已复制" : "复制地址") {
-                            let url = launcherStore.lanHostURLs[0]
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(url, forType: .string)
-                            copiedURL = url
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                                if copiedURL == url { copiedURL = nil }
+    // MARK: - Top Deploy / LAN Publish Live Progress Banner
+
+    private var deployOrPublishProgressBanner: some View {
+        let titleText: String = {
+            if !launcherStore.progressStage.isEmpty {
+                return launcherStore.progressStage
+            }
+            if launcherStore.isDeployingLocalApp {
+                return "正在部署 .app 到本机 Mac 原生目录…"
+            }
+            if launcherStore.lanHostStarting {
+                return "正在打包 .app 并启动内网分发服务…"
+            }
+            return launcherStore.currentTaskTitle.isEmpty ? "正在执行分发任务…" : launcherStore.currentTaskTitle
+        }()
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(titleText)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                Spacer()
+                if !launcherStore.progressDetailText.isEmpty {
+                    Text(launcherStore.progressDetailText)
+                        .font(Theme.monoSmall)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Button("中止") {
+                    if launcherStore.lanHostStarting && !launcherStore.isRunningTask {
+                        launcherStore.stopLanHostServer()
+                    } else {
+                        launcherStore.cancelActiveTask()
+                    }
+                }
+                .controlSize(.mini)
+            }
+
+            if let frac = launcherStore.progressFraction {
+                ProgressView(value: frac, total: 1.0)
+                    .progressViewStyle(.linear)
+                    .tint(.accentColor)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+            }
+
+            if !launcherStore.progressCurrentFile.isEmpty {
+                Text(launcherStore.progressCurrentFile)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.Metric.innerRadius, style: .continuous)
+                .fill(Color.accentColor.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.Metric.innerRadius, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Dedicated LAN Host Distribution Card
+
+    private var lanHostDistributionCard: some View {
+        let running = launcherStore.lanHostRunning
+        let starting = launcherStore.lanHostStarting
+        return Card(
+            title: "内网分发服务 (LAN Host)",
+            icon: "antenna.radiowaves.left.and.right",
+            subtitle: running
+                ? "端口 \(launcherStore.lanHostPortActual) 运行中 · 同事可在「Mac 原生 (.app)」粘贴地址拉取"
+                : (starting ? "正在打包归档并启动 HTTP 分发服务…" : "在上方产物列表点击「发布到内网」即可开启局域网分发")
+        ) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    StatusDot(on: running, size: 7, pulsing: running || starting)
+                    Text(running ? "分发中" : (starting ? "启动中" : "未启动"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(running ? Color.green : (starting ? Color.orange : Color.secondary))
+                }
+
+                HStack(spacing: 4) {
+                    Text("端口")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    TextField("18080", text: $lanPortInput)
+                        .font(Theme.monoSmall)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 64)
+                        .disabled(running || starting)
+                        .onChange(of: lanPortInput) { _, val in
+                            if let p = Int(val.trimmingCharacters(in: .whitespaces)), (1024...65535).contains(p) {
+                                launcherStore.macHostPort = p
                             }
                         }
-                        .controlSize(.mini)
+                }
+
+                MiniButton(icon: "arrow.clockwise", help: "重新检测本机局域网 IP") {
+                    launcherStore.refreshDetectedLanIPs()
+                }
+
+                if running, let primaryURL = launcherStore.lanHostURLs.first {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(primaryURL, forType: .string)
+                        copiedURL = primaryURL
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                            if copiedURL == primaryURL { copiedURL = nil }
+                        }
+                    } label: {
+                        Label(copiedURL == primaryURL ? "已复制地址" : "一键复制分发地址", systemImage: copiedURL == primaryURL ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
                     }
-                    .padding(8)
-                    .background(Theme.wellBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.Metric.controlRadius, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Theme.Metric.controlRadius, style: .continuous)
-                            .strokeBorder(Theme.border, lineWidth: 1)
-                    )
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+
+                if running || starting {
+                    DangerButton(title: "停止分发", systemImage: "stop.fill", enabled: true) {
+                        launcherStore.stopLanHostServer()
+                    }
+                }
+            }
+        } content: {
+            VStack(alignment: .leading, spacing: 8) {
+                if let err = launcherStore.lanHostError, !err.isEmpty {
+                    Notice(icon: "xmark.octagon.fill", color: .red, text: err)
+                }
+
+                if running && !launcherStore.lanHostURLs.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(launcherStore.lanHostURLs, id: \.self) { url in
+                            HStack(spacing: 6) {
+                                Text(url)
+                                    .font(Theme.monoSmall)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+                                Spacer(minLength: 4)
+                                Button(copiedURL == url ? "已复制" : "复制地址") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(url, forType: .string)
+                                    copiedURL = url
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                        if copiedURL == url { copiedURL = nil }
+                                    }
+                                }
+                                .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Theme.wellBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Metric.controlRadius, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: Theme.Metric.controlRadius, style: .continuous)
+                                    .strokeBorder(Theme.border, lineWidth: 1)
+                            )
+                        }
+                    }
+
+                    if let hm = launcherStore.lanHostManifest {
+                        HStack(spacing: 10) {
+                            if let pkg = hm.package_name, !pkg.isEmpty {
+                                Pill(text: pkg, color: .purple)
+                            }
+                            if let cl = hm.cl, !cl.isEmpty {
+                                Pill(text: "CL\(cl)", color: .blue)
+                            }
+                            Text("\(hm.app_name) · \(ByteCountFormatter.string(fromByteCount: hm.size, countStyle: .file))")
+                                .font(Theme.monoSmall)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("SHA256 \(String(hm.sha256.prefix(12)))…")
+                                .font(Theme.monoSmall)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: "network")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        if let firstIP = launcherStore.detectedLanIPs.first {
+                            Text("本机局域网地址预览：http://\(firstIP):\(launcherStore.macHostPort)/manifest.json")
+                                .font(Theme.monoSmall)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        } else {
+                            Text("暂未检测到活跃局域网 IPv4（启动后可用 127.0.0.1 本机自测）")
+                                .font(Theme.monoSmall)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
         }
