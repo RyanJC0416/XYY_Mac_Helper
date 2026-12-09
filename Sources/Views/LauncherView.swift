@@ -341,7 +341,6 @@ struct LauncherView: View {
     private var localBuildHeaderTrailing: some View {
         let lb = store.localBuild
         let running = lb.isBuilding
-        let latestApp = lb.status?.artifacts.first(where: { $0.kind == "app" })
         let wsEmpty = lb.buildWorkspacePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return HStack(spacing: 8) {
@@ -350,17 +349,6 @@ struct LauncherView: View {
                     showStopLocalBuildConfirm = true
                 }
             } else {
-                if let app = latestApp {
-                    Button {
-                        launcherStorePublish(app)
-                    } label: {
-                        Label("一键发布到内网", systemImage: "antenna.radiowaves.left.and.right")
-                            .font(.system(size: 11.5))
-                    }
-                    .controlSize(.small)
-                    .fixedSize()
-                }
-
                 Button {
                     Task { await lb.startBuild(modeOverride: .full, shareAppPath: store.macShareAppPath) }
                 } label: {
@@ -393,15 +381,6 @@ struct LauncherView: View {
             .disabled(lb.loadingStatus)
             .help("刷新构建进程状态、磁盘容量与产物列表")
         }
-    }
-
-    private func launcherStorePublish(_ app: LocalBuildArtifact) {
-        store.publishLocalBuildToLanHost(
-            appPath: app.path,
-            cl: app.cl ?? "",
-            buildTimestamp: app.build_timestamp ?? "",
-            packageName: app.package_name
-        )
     }
 
     private var windowsHeaderTrailing: some View {

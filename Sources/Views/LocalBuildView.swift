@@ -7,8 +7,17 @@ struct LocalBuildView: View {
     @ObservedObject var store: LocalBuildStore
     @ObservedObject var launcherStore: LauncherStore
 
+    struct LanArchiveCacheInfo: Equatable {
+        let dirPath: String
+        let archiveName: String
+        let packageName: String
+        let sizeBytes: Int64
+    }
+
     @State private var showLibraryCleanConfirm: Bool = false
     @State private var pendingDeleteArtifact: LocalBuildArtifact? = nil
+    @State private var showCleanLanCacheConfirm: Bool = false
+    @State private var lanArchiveCaches: [LanArchiveCacheInfo] = []
     @State private var showFullLogSheet: Bool = false
     @State private var fullLogContent: String = ""
     @State private var copiedURL: String? = nil
@@ -67,8 +76,15 @@ struct LocalBuildView: View {
             }
         }
         .onAppear {
-            lanPortInput = "\(launcherStore.macHostPort)"
+            lanPortInput = String(launcherStore.macHostPort)
+            refreshLanArchiveCaches()
             Task { await launcherStore.probeExistingLanHost() }
+        }
+        .onChange(of: launcherStore.lanHostRunning) { _, _ in
+            refreshLanArchiveCaches()
+        }
+        .onChange(of: launcherStore.lanHostStarting) { _, _ in
+            refreshLanArchiveCaches()
         }
         .alert("确认清空独立 Library 与 HybridCLRData 缓存？", isPresented: $showLibraryCleanConfirm) {
             Button("取消", role: .cancel) {}
@@ -102,6 +118,15 @@ struct LocalBuildView: View {
             }
         } message: { item in
             Text("将永久删除 \(item.package_name)（\(LocalBuildStore.formatBytes(item.size_bytes))），不影响已部署到「Mac 原生 (.app)」目录的副本。")
+        }
+        .alert("确认清理内网分发归档缓存？", isPresented: $showCleanLanCacheConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("确认清理", role: .destructive) {
+                clearLanArchiveCaches()
+            }
+        } message: {
+            let total = lanArchiveCaches.reduce(Int64(0)) { $0 + $1.sizeBytes }
+            Text("将删除 \(lanArchiveCaches.count) 份本地分发 .tar.gz 归档（共 \(LocalBuildStore.formatBytes(total))），不影响已构建的 .app 与已部署版本；下次开启分发时会自动重新打包。")
         }
         .sheet(isPresented: $showFullLogSheet) {
             fullLogSheet
@@ -215,48 +240,6 @@ struct LocalBuildView: View {
                         }
                         Pill(text: LocalThermalProfile(normalizing: summary.thermal).shortLabel, color: .secondary)
                         Spacer()
-                        if let appPath = summary.app_path, !appPath.isEmpty, FileManager.default.fileExists(atPath: appPath) {
-                            Button {
-                                Task {
-                                    await launcherStore.deployLocalBuildToMacInstallDir(
-                                        appPath: appPath,
-                                        cl: summary.cl ?? "",
-                                        buildTimestamp: summary.build_timestamp ?? "",
-                                        packageName: summary.package_name
-                                    )
-                                }
-                            } label: {
-                                Label(
-                                    launcherStore.isDeployingLocalApp ? "部署中…" : "部署到本机",
-                                    systemImage: "arrow.down.app"
-                                )
-                                .font(.system(size: 11))
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(launcherStore.isRunningTask || launcherStore.isDeployingLocalApp)
-
-                            Button {
-                                launcherStore.publishLocalBuildToLanHost(
-                                    appPath: appPath,
-                                    cl: summary.cl ?? "",
-                                    buildTimestamp: summary.build_timestamp ?? "",
-                                    packageName: summary.package_name
-                                )
-                            } label: {
-                                Label("发布到内网", systemImage: "antenna.radiowaves.left.and.right")
-                                    .font(.system(size: 11))
-                            }
-                            .controlSize(.small)
-
-                            Button {
-                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: appPath)])
-                            } label: {
-                                Label("在访达显示", systemImage: "folder")
-                                    .font(.system(size: 11))
-                            }
-                            .controlSize(.small)
-                        }
                         if let lp = summary.log_path, !lp.isEmpty, FileManager.default.fileExists(atPath: lp) {
                             Button("查看日志") {
                                 loadFullLog(path: lp)
@@ -593,13 +576,15 @@ struct LocalBuildView: View {
             return ""
         }()
         let portStr = String(running ? launcherStore.lanHostPortActual : launcherStore.macHostPort)
+        let activeShareURL: String? = running ? launcherStore.lanHostURLs.first(where: { !$0.isEmpty }) : nil
+        let totalCacheBytes = lanArchiveCaches.reduce(Int64(0)) { $0 + $1.sizeBytes }
 
         return Card(
             title: "内网分发服务 (LAN Host)",
             icon: "antenna.radiowaves.left.and.right",
             subtitle: running
                 ? "端口 \(portStr) 运行中 · 同事可在「Mac 原生 (.app)」粘贴地址拉取"
-                : (starting ? "正在打包归档并启动 HTTP 分发服务…" : "点击右侧「启动分发」或在上方产物列表点击「发布到内网」")
+                : (starting ? "正在打包归档并启动 HTTP 分发服务…" : "未启动 · 点击右侧「启动分发」或上方产物行「局域网分发」")
         ) {
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
@@ -607,43 +592,6 @@ struct LocalBuildView: View {
                     Text(running ? "分发中" : (starting ? "启动中" : "未启动"))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(running ? Color.green : (starting ? Color.orange : Color.secondary))
-                }
-
-                HStack(spacing: 4) {
-                    Text("端口")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    TextField("18080", text: $lanPortInput)
-                        .font(Theme.monoSmall)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 64)
-                        .disabled(running || starting)
-                        .onChange(of: lanPortInput) { _, val in
-                            if let p = Int(val.trimmingCharacters(in: .whitespaces)), (1024...65535).contains(p) {
-                                launcherStore.macHostPort = p
-                            }
-                        }
-                }
-
-                MiniButton(icon: "arrow.clockwise", help: "重新检测本机局域网 IP 与分发服务状态") {
-                    launcherStore.refreshDetectedLanIPs()
-                    Task { await launcherStore.probeExistingLanHost() }
-                }
-
-                if running, let primaryURL = launcherStore.lanHostURLs.first {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(primaryURL, forType: .string)
-                        copiedURL = primaryURL
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                            if copiedURL == primaryURL { copiedURL = nil }
-                        }
-                    } label: {
-                        Label(copiedURL == primaryURL ? "已复制地址" : "一键复制分发地址", systemImage: copiedURL == primaryURL ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
                 }
 
                 if running || starting {
@@ -689,85 +637,206 @@ struct LocalBuildView: View {
                     Notice(icon: "xmark.octagon.fill", color: .red, text: err)
                 }
 
-                if running && !launcherStore.lanHostURLs.isEmpty {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(launcherStore.lanHostURLs, id: \.self) { url in
-                            HStack(spacing: 6) {
-                                Text(url)
-                                    .font(Theme.monoSmall)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .textSelection(.enabled)
-                                Spacer(minLength: 4)
-                                Button(copiedURL == url ? "已复制" : "复制地址") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(url, forType: .string)
-                                    copiedURL = url
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                                        if copiedURL == url { copiedURL = nil }
-                                    }
-                                }
-                                .controlSize(.mini)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Theme.wellBackground)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.Metric.controlRadius, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: Theme.Metric.controlRadius, style: .continuous)
-                                    .strokeBorder(Theme.border, lineWidth: 1)
-                            )
-                        }
-                    }
-
-                    if let hm = launcherStore.lanHostManifest {
-                        HStack(spacing: 10) {
-                            if let pkg = hm.package_name, !pkg.isEmpty {
-                                Pill(text: pkg, color: .purple)
-                            }
-                            if let cl = hm.cl, !cl.isEmpty {
-                                Pill(text: "CL\(cl)", color: .blue)
-                            }
-                            Text("\(hm.app_name) · \(ByteCountFormatter.string(fromByteCount: hm.size, countStyle: .file))")
+                // 第一行：分发地址栏 + 一键复制（仅运行中有真实地址时可交互）+ 端口与刷新
+                HStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: activeShareURL != nil ? "link.circle.fill" : "network.slash")
+                            .font(.system(size: 12))
+                            .foregroundStyle(activeShareURL != nil ? Color.green : Color.secondary)
+                        if let url = activeShareURL {
+                            Text(url)
                                 .font(Theme.monoSmall)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text("SHA256 \(String(hm.sha256.prefix(12)))…")
-                                .font(Theme.monoSmall)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 4) {
-                        if !shareDisplayName.isEmpty {
-                            HStack(spacing: 6) {
-                                Text("待分发包体：")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                Pill(text: shareDisplayName, color: .purple)
-                            }
-                        }
-                        HStack(spacing: 6) {
-                            Image(systemName: "network")
+                                .foregroundStyle(Color.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        } else {
+                            Text(starting ? "正在准备归档并绑定端口 \(portStr)…" : "服务未启动，启动分发后将生成可复制的局域网地址")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
-                            if let firstIP = launcherStore.detectedLanIPs.first {
-                                Text("本机局域网地址预览：http://\(firstIP):\(portStr)/manifest.json")
-                                    .font(Theme.monoSmall)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .textSelection(.enabled)
-                            } else {
-                                Text("暂未检测到活跃局域网 IPv4（启动后可用 127.0.0.1 本机自测）")
-                                    .font(Theme.monoSmall)
-                                    .foregroundStyle(.secondary)
-                            }
+                                .lineLimit(1)
                         }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Theme.wellBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Metric.controlRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.Metric.controlRadius, style: .continuous)
+                            .strokeBorder(activeShareURL != nil ? Color.green.opacity(0.4) : Theme.border, lineWidth: 1)
+                    )
+
+                    if let url = activeShareURL {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(url, forType: .string)
+                            copiedURL = url
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                if copiedURL == url { copiedURL = nil }
+                            }
+                        } label: {
+                            Label(copiedURL == url ? "已复制" : "一键复制分发地址", systemImage: copiedURL == url ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } else {
+                        Button {} label: {
+                            Label("一键复制分发地址", systemImage: "doc.on.doc")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(true)
+                    }
+
+                    HStack(spacing: 4) {
+                        Text("端口")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        TextField("18080", text: $lanPortInput)
+                            .font(Theme.monoSmall)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 64)
+                            .disabled(running || starting)
+                            .onChange(of: lanPortInput) { _, val in
+                                if let p = Int(val.trimmingCharacters(in: .whitespaces)), (1024...65535).contains(p) {
+                                    launcherStore.macHostPort = p
+                                }
+                            }
+                    }
+
+                    MiniButton(icon: "arrow.clockwise", help: "刷新局域网 IP、服务状态与归档缓存") {
+                        launcherStore.refreshDetectedLanIPs()
+                        refreshLanArchiveCaches()
+                        Task { await launcherStore.probeExistingLanHost() }
+                    }
+                }
+
+                // 第二行：当前分发包 / 待分发包元数据
+                if running, let hm = launcherStore.lanHostManifest {
+                    HStack(spacing: 8) {
+                        if let pkg = hm.package_name, !pkg.isEmpty {
+                            Pill(text: pkg, color: .purple)
+                        }
+                        if let cl = hm.cl, !cl.isEmpty {
+                            Pill(text: "CL\(cl)", color: .blue)
+                        }
+                        Text("\(hm.app_name) · \(ByteCountFormatter.string(fromByteCount: hm.size, countStyle: .file))")
+                            .font(Theme.monoSmall)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("SHA256 \(String(hm.sha256.prefix(12)))…")
+                            .font(Theme.monoSmall)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if !shareDisplayName.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("当前目标包：")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Pill(text: shareDisplayName, color: .purple)
+                        Spacer()
+                    }
+                }
+
+                Divider()
+
+                // 第三行：本地分发归档缓存 (.tar.gz) 可视化与一键清理
+                HStack(spacing: 8) {
+                    Image(systemName: "archivebox")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    if lanArchiveCaches.isEmpty {
+                        Text("分发归档缓存：暂无（首次启动分发时自动打包生成）")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    } else {
+                        let firstName = lanArchiveCaches.first?.archiveName ?? ""
+                        let summaryText = lanArchiveCaches.count == 1
+                            ? "归档缓存：\(firstName)（\(LocalBuildStore.formatBytes(totalCacheBytes))）"
+                            : "归档缓存：\(lanArchiveCaches.count) 份 .tar.gz（共 \(LocalBuildStore.formatBytes(totalCacheBytes))）"
+                        Text(summaryText)
+                            .font(Theme.monoSmall)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("访达") {
+                            NSWorkspace.shared.open(lanHostCacheRootURL())
+                        }
+                        .controlSize(.mini)
+                        Button("清理归档", role: .destructive) {
+                            showCleanLanCacheConfirm = true
+                        }
+                        .controlSize(.mini)
+                        .disabled(running || starting)
                     }
                 }
             }
         }
+    }
+
+    private func lanHostCacheRootURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/XYY_Mac_Helper/launcher/lan_host", isDirectory: true)
+    }
+
+    private func refreshLanArchiveCaches() {
+        let root = lanHostCacheRootURL()
+        guard let children = try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            lanArchiveCaches = []
+            return
+        }
+        var items: [LanArchiveCacheInfo] = []
+        for dir in children {
+            let mfURL = dir.appendingPathComponent("manifest.json")
+            var archiveName = ""
+            var pkgName = dir.lastPathComponent
+            var sizeBytes: Int64 = 0
+            if let data = try? Data(contentsOf: mfURL),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                archiveName = (obj["archive"] as? String) ?? ""
+                pkgName = (obj["package_name"] as? String) ?? pkgName
+                if let n = obj["size"] as? NSNumber { sizeBytes = n.int64Value }
+            }
+            if sizeBytes == 0, let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
+                for f in files {
+                    if f.pathExtension == "gz" || f.pathExtension == "zst" || f.pathExtension == "tar" {
+                        if archiveName.isEmpty { archiveName = f.lastPathComponent }
+                        let rv = try? f.resourceValues(forKeys: [.fileSizeKey])
+                        sizeBytes += Int64(rv?.fileSize ?? 0)
+                    }
+                }
+            }
+            if !archiveName.isEmpty || sizeBytes > 0 {
+                items.append(LanArchiveCacheInfo(
+                    dirPath: dir.path,
+                    archiveName: archiveName.isEmpty ? pkgName : archiveName,
+                    packageName: pkgName,
+                    sizeBytes: sizeBytes
+                ))
+            }
+        }
+        lanArchiveCaches = items.sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+
+    private func clearLanArchiveCaches() {
+        let fm = FileManager.default
+        var freed: Int64 = 0
+        for item in lanArchiveCaches {
+            freed += item.sizeBytes
+            try? fm.removeItem(atPath: item.dirPath)
+        }
+        refreshLanArchiveCaches()
+        store.noticeIsError = false
+        store.noticeMessage = "已清理内网分发归档缓存，释放 \(LocalBuildStore.formatBytes(freed))"
     }
 
     // MARK: - Left Card 2: Chronological Artifacts & LAN Publish
@@ -848,7 +917,7 @@ struct LocalBuildView: View {
                                 .controlSize(.small)
                                 .disabled(launcherStore.isRunningTask || launcherStore.isDeployingLocalApp)
 
-                                Button("发布到内网") {
+                                Button(item.is_lan_shared && launcherStore.lanHostRunning ? "分发中" : "局域网分发") {
                                     launcherStore.publishLocalBuildToLanHost(
                                         appPath: item.path,
                                         cl: item.cl ?? "",
@@ -857,6 +926,7 @@ struct LocalBuildView: View {
                                     )
                                 }
                                 .controlSize(.small)
+                                .disabled((item.is_lan_shared && launcherStore.lanHostRunning) || launcherStore.lanHostStarting)
                             }
 
                             Button("在访达打开") {

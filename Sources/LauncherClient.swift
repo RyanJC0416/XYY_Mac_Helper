@@ -1694,10 +1694,11 @@ final class LauncherStore: ObservableObject {
         appPath: String,
         cl: String = "",
         buildTimestamp: String = "",
-        packageName: String = ""
+        packageName: String = "",
+        forceRepack: Bool = false
     ) {
         macShareAppPath = appPath
-        startLanHostServer(forceRepack: true, cl: cl, buildTimestamp: buildTimestamp, packageName: packageName)
+        startLanHostServer(forceRepack: forceRepack, cl: cl, buildTimestamp: buildTimestamp, packageName: packageName)
     }
 
     func startLanHostServer(
@@ -1750,6 +1751,7 @@ final class LauncherStore: ObservableObject {
 
     func stopLanHostServer() {
         lanHostBridge.stop()
+        killOrphanLanHostProcesses()
         lanHostRunning = false
         lanHostStarting = false
         appendLog(level: "WARN", message: "已请求停止本机内网 HTTP 分发服务")
@@ -1757,8 +1759,18 @@ final class LauncherStore: ObservableObject {
 
     func stopLanHostServerSync() {
         lanHostBridge.stopSync()
+        killOrphanLanHostProcesses()
         lanHostRunning = false
         lanHostStarting = false
+    }
+
+    private func killOrphanLanHostProcesses() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        p.arguments = ["-f", "xyy_launcher.py.*mac-serve"]
+        p.standardOutput = Pipe()
+        p.standardError = Pipe()
+        try? p.run()
     }
 
     /// 探测本机当前端口是否已有存活的 LAN Host 分发服务（如外部拉起或残留进程），有则自动同步状态。
