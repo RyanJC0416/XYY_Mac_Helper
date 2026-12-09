@@ -409,7 +409,7 @@ struct LocalBuildView: View {
 
                 pickerRow(
                     label: "构建脚本 (.sh)",
-                    placeholder: store.status?.resolved_script_path ?? "留空则自动查找 <工作区>/scripts/run_osx_build.sh",
+                    placeholder: store.status?.resolved_script_path ?? "留空自动使用 Helper 内置构建脚本",
                     text: $store.buildScriptPath
                 ) {
                     pickScriptFile(current: store.buildScriptPath) { p in

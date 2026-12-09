@@ -176,6 +176,7 @@ def resolve_script_path(build_root: str, unity_dir: str, script_path: str = "") 
         abs_s = os.path.abspath(os.path.expanduser(explicit))
         return abs_s if os.path.isfile(abs_s) else abs_s
     for cand in (
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_osx_build.sh"),
         os.path.join(build_root, "scripts", "run_osx_build.sh"),
         os.path.join(unity_dir, "scripts", "run_osx_build.sh"),
         os.path.join(build_root, "run_osx_build.sh"),
@@ -1973,6 +1974,9 @@ def op_mac_build_run(
     env["XYY_BUILD_TS"] = bts
     env["XYY_BUILD_TAG"] = run_tag
     env["XYY_CLEAN_BUILD_CACHE"] = clean_flag
+    env["XYY_BUILD_PROJECT_PATH"] = unity_dir
+    if source_workspace and source_workspace.strip():
+        env["XYY_SOURCE_WORKSPACE"] = os.path.abspath(os.path.expanduser(source_workspace.strip()))
 
     if resolved_script:
         if not os.path.isfile(resolved_script):
