@@ -1761,6 +1761,30 @@ final class LauncherStore: ObservableObject {
         lanHostStarting = false
     }
 
+    /// 探测本机当前端口是否已有存活的 LAN Host 分发服务（如外部拉起或残留进程），有则自动同步状态。
+    func probeExistingLanHost() async {
+        guard !lanHostRunning && !lanHostStarting else { return }
+        let port = macHostPort
+        guard let url = URL(string: "http://127.0.0.1:\(port)/manifest.json") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 1.2
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
+            if let manifest = try? JSONDecoder().decode(MacAppManifest.self, from: data) {
+                lanHostManifest = manifest
+                lanHostPortActual = port
+                lanHostRunning = true
+                lanHostError = nil
+                refreshDetectedLanIPs()
+                let ips = detectedLanIPs.isEmpty ? ["127.0.0.1"] : detectedLanIPs
+                lanHostURLs = ips.map { "http://\($0):\(port)/manifest.json" }
+            }
+        } catch {
+            // 端口未监听属正常状态，静默忽略
+        }
+    }
+
     private func handleLanHostStreamLine(_ line: String) {
         guard let data = line.data(using: .utf8),
               let env = try? JSONDecoder().decode(LauncherStreamEnvelope.self, from: data) else {

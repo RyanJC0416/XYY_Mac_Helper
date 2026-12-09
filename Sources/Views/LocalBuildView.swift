@@ -68,6 +68,7 @@ struct LocalBuildView: View {
         }
         .onAppear {
             lanPortInput = "\(launcherStore.macHostPort)"
+            Task { await launcherStore.probeExistingLanHost() }
         }
         .alert("确认清空独立 Library 与 HybridCLRData 缓存？", isPresented: $showLibraryCleanConfirm) {
             Button("取消", role: .cancel) {}
@@ -577,12 +578,28 @@ struct LocalBuildView: View {
     private var lanHostDistributionCard: some View {
         let running = launcherStore.lanHostRunning
         let starting = launcherStore.lanHostStarting
+        let latestApp = (store.status?.artifacts ?? []).first(where: { $0.kind == "app" })
+        let activeSharePath = launcherStore.macShareAppPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSharePath = !activeSharePath.isEmpty ? activeSharePath : (latestApp?.path ?? "")
+        let shareDisplayName: String = {
+            if let matched = (store.status?.artifacts ?? []).first(where: { $0.path == effectiveSharePath }) {
+                return matched.package_name
+            }
+            if !effectiveSharePath.isEmpty {
+                let u = URL(fileURLWithPath: effectiveSharePath)
+                let parent = u.deletingLastPathComponent().lastPathComponent
+                return parent.hasPrefix("XYY_Mac_") ? parent : u.lastPathComponent
+            }
+            return ""
+        }()
+        let portStr = String(running ? launcherStore.lanHostPortActual : launcherStore.macHostPort)
+
         return Card(
             title: "内网分发服务 (LAN Host)",
             icon: "antenna.radiowaves.left.and.right",
             subtitle: running
-                ? "端口 \(launcherStore.lanHostPortActual) 运行中 · 同事可在「Mac 原生 (.app)」粘贴地址拉取"
-                : (starting ? "正在打包归档并启动 HTTP 分发服务…" : "在上方产物列表点击「发布到内网」即可开启局域网分发")
+                ? "端口 \(portStr) 运行中 · 同事可在「Mac 原生 (.app)」粘贴地址拉取"
+                : (starting ? "正在打包归档并启动 HTTP 分发服务…" : "点击右侧「启动分发」或在上方产物列表点击「发布到内网」")
         ) {
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
@@ -608,8 +625,9 @@ struct LocalBuildView: View {
                         }
                 }
 
-                MiniButton(icon: "arrow.clockwise", help: "重新检测本机局域网 IP") {
+                MiniButton(icon: "arrow.clockwise", help: "重新检测本机局域网 IP 与分发服务状态") {
                     launcherStore.refreshDetectedLanIPs()
+                    Task { await launcherStore.probeExistingLanHost() }
                 }
 
                 if running, let primaryURL = launcherStore.lanHostURLs.first {
@@ -632,6 +650,37 @@ struct LocalBuildView: View {
                     DangerButton(title: "停止分发", systemImage: "stop.fill", enabled: true) {
                         launcherStore.stopLanHostServer()
                     }
+                } else {
+                    Button {
+                        if let p = Int(lanPortInput.trimmingCharacters(in: .whitespaces)), (1024...65535).contains(p) {
+                            launcherStore.macHostPort = p
+                        } else {
+                            lanPortInput = String(launcherStore.macHostPort)
+                        }
+                        if launcherStore.macShareAppPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let latest = latestApp {
+                            launcherStore.macShareAppPath = latest.path
+                            launcherStore.startLanHostServer(
+                                forceRepack: false,
+                                cl: latest.cl ?? "",
+                                buildTimestamp: latest.build_timestamp ?? "",
+                                packageName: latest.package_name
+                            )
+                        } else {
+                            let matched = (store.status?.artifacts ?? []).first(where: { $0.path == effectiveSharePath })
+                            launcherStore.startLanHostServer(
+                                forceRepack: false,
+                                cl: matched?.cl ?? "",
+                                buildTimestamp: matched?.build_timestamp ?? "",
+                                packageName: matched?.package_name ?? shareDisplayName
+                            )
+                        }
+                    } label: {
+                        Label("启动分发", systemImage: "play.fill")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(effectiveSharePath.isEmpty)
                 }
             }
         } content: {
@@ -689,21 +738,31 @@ struct LocalBuildView: View {
                         }
                     }
                 } else {
-                    HStack(spacing: 6) {
-                        Image(systemName: "network")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        if let firstIP = launcherStore.detectedLanIPs.first {
-                            Text("本机局域网地址预览：http://\(firstIP):\(launcherStore.macHostPort)/manifest.json")
-                                .font(Theme.monoSmall)
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !shareDisplayName.isEmpty {
+                            HStack(spacing: 6) {
+                                Text("待分发包体：")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                Pill(text: shareDisplayName, color: .purple)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            Image(systemName: "network")
+                                .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .textSelection(.enabled)
-                        } else {
-                            Text("暂未检测到活跃局域网 IPv4（启动后可用 127.0.0.1 本机自测）")
-                                .font(Theme.monoSmall)
-                                .foregroundStyle(.secondary)
+                            if let firstIP = launcherStore.detectedLanIPs.first {
+                                Text("本机局域网地址预览：http://\(firstIP):\(portStr)/manifest.json")
+                                    .font(Theme.monoSmall)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+                            } else {
+                                Text("暂未检测到活跃局域网 IPv4（启动后可用 127.0.0.1 本机自测）")
+                                    .font(Theme.monoSmall)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
