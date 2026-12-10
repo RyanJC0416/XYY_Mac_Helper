@@ -35,6 +35,7 @@ struct PspConfigResult: Codable, Sendable {
     let psp_dir_exists: Bool
     let project_name: String
     let cur_version: String
+    let local_content_commit: String?
     let lock_user: String
     let last_server: String
     let servers: [PspServerInfo]
@@ -77,6 +78,7 @@ struct PspVersionsListResult: Codable, Sendable {
     let success: Bool
     let items: [PspVersionItem]
     let count: Int
+    let local_content_commit: String?
 }
 
 struct PspActorsListResult: Codable, Sendable {
@@ -275,6 +277,9 @@ final class PspStore: ObservableObject {
 
     @Published var versions: [PspVersionItem] = []
     @Published var loadingVersions: Bool = false
+    @Published var versionsFetchedAt: Date? = nil
+    @Published var versionsServer: String = ""
+    @Published var localContentCommit: String = ""
     @Published var actors: [String] = []
     @Published var actorDumps: [String] = []
     @Published var loadingActors: Bool = false
@@ -345,6 +350,7 @@ final class PspStore: ObservableObject {
         do {
             let cfg = try await bridge.runJSON(PspConfigResult.self, workspace: workspace, subcommandArgs: ["config", "--json"])
             self.config = cfg
+            self.localContentCommit = (cfg.local_content_commit ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if self.selectedServerName.isEmpty || !cfg.servers.contains(where: { $0.name == self.selectedServerName }) {
                 self.selectedServerName = cfg.last_server.isEmpty ? (cfg.servers.first?.name ?? "") : cfg.last_server
             }
@@ -370,6 +376,8 @@ final class PspStore: ObservableObject {
         lockMessage = ""
         serviceState = "unknown"
         versions = []
+        versionsFetchedAt = nil
+        versionsServer = ""
         await connectAndStatus(workspace: workspace, lock: true)
     }
 
@@ -494,17 +502,44 @@ final class PspStore: ObservableObject {
 
     // MARK: - Versions & Upgrade
 
+    func versionMatchesLocalCommit(_ versionName: String) -> Bool {
+        let commit = localContentCommit.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !commit.isEmpty else { return false }
+        return versionName.contains("_\(commit)_")
+    }
+
+    func ensureFreshVersions(workspace: String, maxAgeSeconds: TimeInterval = 180) async {
+        guard !selectedServerName.isEmpty, !loadingVersions, !isRunning else { return }
+        let stale: Bool
+        if versions.isEmpty || versionsServer != selectedServerName || versionsFetchedAt == nil {
+            stale = true
+        } else if let fetchedAt = versionsFetchedAt, Date().timeIntervalSince(fetchedAt) > maxAgeSeconds {
+            stale = true
+        } else {
+            stale = false
+        }
+        if stale {
+            await fetchVersions(workspace: workspace)
+        }
+    }
+
     func fetchVersions(workspace: String) async {
         guard requireServer() else { return }
+        let targetServer = selectedServerName
         loadingVersions = true
         defer { loadingVersions = false }
         do {
             let res = try await bridge.runJSON(
                 PspVersionsListResult.self,
                 workspace: workspace,
-                subcommandArgs: ["versions-list", "--server", selectedServerName, "--json"]
+                subcommandArgs: ["versions-list", "--server", targetServer, "--json"]
             )
             self.versions = res.items
+            self.versionsFetchedAt = Date()
+            self.versionsServer = targetServer
+            if let commit = res.local_content_commit {
+                self.localContentCommit = commit.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             showNotice("已拉取 \(res.count) 个服务器可选版本", isError: false)
         } catch {
             showNotice("获取版本列表失败：\(error.localizedDescription)", isError: true)

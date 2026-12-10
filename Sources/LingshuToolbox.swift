@@ -463,6 +463,7 @@ final class BinToolsWatchService {
             let bincmdDir = URL(fileURLWithPath: workspaceRoot)
                 .appendingPathComponent("client/dev/design/tools/Output_BinTools/macos-arm64")
             let bincmdExe = bincmdDir.appendingPathComponent("BinCmd")
+            let dstCore = bincmdDir.appendingPathComponent("BinCore.dll")
 
             if let bundledDir = Bundle.main.resourceURL?.appendingPathComponent("bincmd/macos-arm64"),
                fm.fileExists(atPath: bundledDir.appendingPathComponent("BinCmd").path) {
@@ -481,6 +482,57 @@ final class BinToolsWatchService {
                     }
                 }
             }
+
+            var env = ProcessInfo.processInfo.environment
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            let extra = [home + "/.local/bin", "/usr/local/share/dotnet", "/opt/homebrew/bin", "/usr/local/bin"]
+            let oldPath = env["PATH"] ?? "/usr/bin:/bin"
+            env["PATH"] = (extra + [oldPath]).joined(separator: ":")
+            if fm.fileExists(atPath: "/usr/local/share/dotnet") {
+                env["DOTNET_ROOT"] = "/usr/local/share/dotnet"
+            }
+            env["DOTNET_ROLL_FORWARD"] = "Major"
+
+            // 若 BinTools 源码比本地 BinCore.dll 新，启动 --watch 前先自动重编 OSX-arm64
+            let latestSrc = Self.latestBinToolsSourceMtime(workspaceRoot: workspaceRoot)
+            let dstCoreDate = (try? dstCore.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            let needsRebuild = !fm.fileExists(atPath: bincmdExe.path)
+                || !fm.fileExists(atPath: dstCore.path)
+                || latestSrc.timeIntervalSince(dstCoreDate) > 1.0
+            if needsRebuild {
+                let csproj = URL(fileURLWithPath: workspaceRoot)
+                    .appendingPathComponent("client/dev/tools/BinTools/BinCmd/BinCmd.csproj").path
+                let dotnetCandidates = [
+                    "/usr/local/share/dotnet/dotnet",
+                    "/opt/homebrew/bin/dotnet",
+                    "/usr/local/bin/dotnet",
+                ]
+                if fm.fileExists(atPath: csproj),
+                   let dotnetPath = dotnetCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
+                    onBatch(["[服务] 检测到 BinTools 源码更新，正在自动编译 OSX-arm64..."])
+                    try? fm.createDirectory(at: bincmdDir, withIntermediateDirectories: true)
+                    let buildProc = Process()
+                    buildProc.executableURL = URL(fileURLWithPath: dotnetPath)
+                    buildProc.arguments = ["build", csproj, "-c", "OSX-arm64", "-r", "osx-arm64", "-o", bincmdDir.path]
+                    buildProc.environment = env
+                    let buildOut = Pipe()
+                    buildProc.standardOutput = buildOut
+                    buildProc.standardError = buildOut
+                    if (try? buildProc.run()) != nil {
+                        buildProc.waitUntilExit()
+                        if buildProc.terminationStatus == 0 {
+                            onBatch(["[服务] BinTools OSX-arm64 自动重编完成"])
+                        } else {
+                            let errData = buildOut.fileHandleForReading.readDataToEndOfFile()
+                            let errTail = String(data: errData, encoding: .utf8)?.suffix(300) ?? ""
+                            onBatch(["[WARN] BinTools 自动重编失败（exit \(buildProc.terminationStatus)），将继续使用现有 BinCmd：\(errTail)"])
+                        }
+                    }
+                } else if fm.fileExists(atPath: bincmdExe.path) {
+                    onBatch(["[WARN] 检测到 BinTools 源码更新，但本机未安装 .NET SDK，将继续使用现有 BinCmd"])
+                }
+            }
+
             try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bincmdExe.path)
 
             guard isCurrent() else { return }
@@ -498,16 +550,6 @@ final class BinToolsWatchService {
                 proc.arguments = ["--watch"]
             }
             proc.currentDirectoryURL = bincmdDir
-
-            var env = ProcessInfo.processInfo.environment
-            let home = FileManager.default.homeDirectoryForCurrentUser.path
-            let extra = [home + "/.local/bin", "/usr/local/share/dotnet", "/opt/homebrew/bin", "/usr/local/bin"]
-            let oldPath = env["PATH"] ?? "/usr/bin:/bin"
-            env["PATH"] = (extra + [oldPath]).joined(separator: ":")
-            if fm.fileExists(atPath: "/usr/local/share/dotnet") {
-                env["DOTNET_ROOT"] = "/usr/local/share/dotnet"
-            }
-            env["DOTNET_ROLL_FORWARD"] = "Major"
             proc.environment = env
 
             let inPipe = Pipe()
@@ -635,5 +677,35 @@ final class BinToolsWatchService {
                 if proc.isRunning { proc.terminate() }
             }
         }
+    }
+
+    private static func latestBinToolsSourceMtime(workspaceRoot: String) -> Date {
+        let fm = FileManager.default
+        var latest = Date.distantPast
+        for sub in ["BinCore", "BinCmd"] {
+            let base = URL(fileURLWithPath: workspaceRoot)
+                .appendingPathComponent("client/dev/tools/BinTools/\(sub)")
+            guard let enumerator = fm.enumerator(
+                at: base,
+                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for case let url as URL in enumerator {
+                let name = url.lastPathComponent
+                if let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey]) {
+                    if vals.isDirectory == true {
+                        if name == "bin" || name == "obj" {
+                            enumerator.skipDescendants()
+                        }
+                        continue
+                    }
+                    if name.hasSuffix(".cs") || name.hasSuffix(".csproj"),
+                       let mt = vals.contentModificationDate, mt > latest {
+                        latest = mt
+                    }
+                }
+            }
+        }
+        return latest
     }
 }

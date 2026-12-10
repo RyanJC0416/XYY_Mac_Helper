@@ -128,16 +128,35 @@ def resolve_env(workspace: Optional[str] = None) -> dict[str, str]:
     }
 
 
+def _latest_bintools_src_mtime(ws_root: str) -> float:
+    latest = 0.0
+    for sub in ("BinCore", "BinCmd"):
+        base = os.path.join(ws_root, "client", "dev", "tools", "BinTools", sub)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in ("bin", "obj")]
+            for fn in filenames:
+                if fn.endswith((".cs", ".csproj")):
+                    try:
+                        mt = os.path.getmtime(os.path.join(dirpath, fn))
+                        if mt > latest:
+                            latest = mt
+                    except OSError:
+                        pass
+    return latest
+
+
 def ensure_bincmd_installed(env: dict[str, str], log: Callable[[str], None] = lambda _m: None) -> tuple[bool, str]:
     exe = env["bincmd_exe"]
     target_dir = env["bincmd_dir"]
     bundled = env["bundled_bincmd_dir"]
     bundled_exe = os.path.join(bundled, "BinCmd")
+    dst_core = os.path.join(target_dir, "BinCore.dll")
+    src_core = os.path.join(bundled, "BinCore.dll")
 
     needs_sync = not os.path.isfile(exe)
-    if not needs_sync and os.path.isfile(os.path.join(bundled, "BinCore.dll")):
-        dst_core = os.path.join(target_dir, "BinCore.dll")
-        src_core = os.path.join(bundled, "BinCore.dll")
+    if not needs_sync and os.path.isfile(src_core):
         if not os.path.isfile(dst_core) or os.path.getmtime(src_core) > os.path.getmtime(dst_core) + 1:
             needs_sync = True
 
@@ -150,14 +169,21 @@ def ensure_bincmd_installed(env: dict[str, str], log: Callable[[str], None] = la
                 shutil.copy2(src, dst)
         log(f"[sync] 已同步 macOS 原生 BinCmd 至 {target_dir}")
 
-    if not os.path.isfile(exe):
+    latest_src = _latest_bintools_src_mtime(env["workspace_root"])
+    needs_build = (
+        (not os.path.isfile(exe))
+        or (not os.path.isfile(dst_core))
+        or (latest_src > os.path.getmtime(dst_core) + 1)
+    )
+    if needs_build:
         csproj = os.path.join(env["workspace_root"], "client", "dev", "tools", "BinTools", "BinCmd", "BinCmd.csproj")
         dotnet_bin = shutil.which("dotnet", path=_extended_path_env().get("PATH"))
         if os.path.isfile(csproj) and dotnet_bin:
-            log(f"[build] 本地未找到 macOS BinCmd，正在使用 {dotnet_bin} 编译 osx-arm64...")
+            reason = "本地未找到 macOS BinCmd" if not os.path.isfile(exe) else "检测到 BinTools 源码更新"
+            log(f"[build] {reason}，正在使用 {dotnet_bin} 编译 OSX-arm64...")
             os.makedirs(target_dir, exist_ok=True)
             proc = subprocess.run(
-                [dotnet_bin, "build", csproj, "-c", "Release", "-r", "osx-arm64", "-o", target_dir],
+                [dotnet_bin, "build", csproj, "-c", "OSX-arm64", "-r", "osx-arm64", "-o", target_dir],
                 env=_extended_path_env(),
                 capture_output=True,
                 text=True,
@@ -167,6 +193,8 @@ def ensure_bincmd_installed(env: dict[str, str], log: Callable[[str], None] = la
                 tail = (proc.stderr or proc.stdout or "").strip()[-400:]
                 return False, f"BinCmd 编译失败，请先在「Mac 适配 → BinTools 导表工具」打上 macOS 补丁后重试：\n{tail}"
             log(f"[build] 已自动编译 macOS 原生 BinCmd 至 {target_dir}")
+        elif os.path.isfile(exe):
+            log("[WARN] 检测到 BinTools 源码有更新，但本机未安装 .NET SDK，将继续使用现有 BinCmd（若遇新规则缺失请安装 .NET SDK 或更新 Helper）")
         else:
             return False, f"未找到 macOS 原生 BinCmd：{exe}（请先在「Mac 适配 → BinTools 导表工具」打补丁并安装 .NET SDK）"
 
@@ -1347,7 +1375,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(msg, flush=True)
 
     if args.cmd == "scan":
-        ok, exe_or_err = ensure_bincmd_installed(env, log=cli_log)
+        ok, exe_or_err = ensure_bincmd_installed(env, log=lambda m: print(m, file=sys.stderr, flush=True))
         pending_cls = list_pending_cls(env)
         payload = {
             "env": env,

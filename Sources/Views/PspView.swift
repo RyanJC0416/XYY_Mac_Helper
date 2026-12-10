@@ -297,6 +297,17 @@ private struct PspContentView: View {
                 startupTimeInput = Self.formattedNow()
             }
         }
+        .onChange(of: activeTab) { _, newTab in
+            if newTab == .version {
+                Task { await store.ensureFreshVersions(workspace: workspaceRoot) }
+            }
+        }
+        .onChange(of: store.selectedServerName) { _, _ in
+            if activeTab == .version {
+                selectedVersion = ""
+                Task { await store.ensureFreshVersions(workspace: workspaceRoot) }
+            }
+        }
         .sheet(item: $pendingParaButton) { btn in
             parameterPromptSheet(for: btn)
         }
@@ -707,6 +718,12 @@ private struct PspContentView: View {
 
                 Spacer()
 
+                if let fetchedAt = store.versionsFetchedAt {
+                    Text("上次刷新 \(Self.formatTimeHMS(fetchedAt))")
+                        .font(Theme.TypeStyle.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Button {
                     Task { await store.fetchVersions(workspace: workspaceRoot) }
                 } label: {
@@ -757,6 +774,9 @@ private struct PspContentView: View {
                                     .font(Theme.mono)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                                if store.versionMatchesLocalCommit(item.name) {
+                                    Pill(text: "匹配本地 \(store.localContentCommit)", color: .green)
+                                }
                                 Spacer()
                             }
                             .padding(.horizontal, Theme.Metric.windowPad)
@@ -819,13 +839,24 @@ private struct PspContentView: View {
 
     private func confirmUpgrade(mode: String, label: String, dangerText: String) {
         let ver = selectedVersion
+        let commit = store.localContentCommit
+        var finalMessage = dangerText
+        if !commit.isEmpty && !store.versionMatchesLocalCommit(ver) && (mode == "auto" || mode == "wipe") {
+            finalMessage = "⚠️ 所选包 commit 与本地 .export-version.json (\(commit)) 不一致，自动上传极可能因 DataMap.xml / server.xml 结构不一致而中断！\n\n\(dangerText)"
+        }
         pendingDanger = PspDangerAction(
             title: "确认执行「\(label)」？",
-            message: dangerText,
+            message: finalMessage,
             confirmLabel: label
         ) {
             Task { await store.runUpgrade(workspace: workspaceRoot, mode: mode, version: ver) }
         }
+    }
+
+    private static func formatTimeHMS(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f.string(from: date)
     }
 
     // MARK: - Tab 3: 角色与时间

@@ -952,6 +952,18 @@ def _xml_structural_digest(xml_bytes: bytes) -> str:
         return hashlib.md5(xml_bytes).hexdigest()
 
 
+def read_local_content_commit(psp_dir: str) -> str:
+    local_path = os.path.join(psp_dir, ".export-version.json")
+    if not os.path.isfile(local_path):
+        return ""
+    try:
+        with open(local_path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        return str(obj.get("content_commit") or "").strip()
+    except Exception:
+        return ""
+
+
 def check_export_version(psp_dir: str, ssh: PspSshSession, emitter: EventEmitter) -> list[str]:
     warnings: list[str] = []
     local_path = os.path.join(psp_dir, ".export-version.json")
@@ -1108,6 +1120,7 @@ def op_config(psp_dir: str) -> dict[str, Any]:
         "psp_dir_exists": os.path.isdir(psp_dir),
         "project_name": psp_cfg["project_name"],
         "cur_version": psp_cfg["cur_version"],
+        "local_content_commit": read_local_content_commit(psp_dir),
         "lock_user": resolve_lock_username(servers[0]["ssh_ip"] if servers else ""),
         "last_server": state.get("last_server") or (servers[0]["name"] if servers else ""),
         "servers": [public_server_view(s) for s in servers],
@@ -1426,13 +1439,17 @@ def op_upload(
 def op_versions_list(
     server: dict[str, Any],
     commands: dict[str, dict[str, Any]],
+    psp_dir: str = "",
 ) -> dict[str, Any]:
     ssh = PspSshSession(server)
     try:
         cmd = render_command(commands, "list_version", server["ssh_home"])
         _, out, err = ssh.run(cmd, timeout=60)
         items = parse_version_list(out or err)
-        return {"success": True, "items": items, "count": len(items)}
+        res: dict[str, Any] = {"success": True, "items": items, "count": len(items)}
+        if psp_dir:
+            res["local_content_commit"] = read_local_content_commit(psp_dir)
+        return res
     finally:
         ssh.cleanup_askpass()
 
@@ -1701,7 +1718,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     emitter=emitter,
                 )
             elif args.cmd == "versions-list":
-                res = op_versions_list(server, commands)
+                res = op_versions_list(server, commands, psp_dir=psp_dir)
             elif args.cmd == "upgrade":
                 res = op_upgrade(psp_dir, server, commands, args.mode, args.version, emitter)
             elif args.cmd == "actors-list":
