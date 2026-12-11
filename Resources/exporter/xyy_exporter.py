@@ -564,6 +564,7 @@ def export_big_sheet_to_small(big_xlsx: str, sheet_name: str, dest_xlsx: str) ->
         '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
         '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
         '<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>'
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
         '</styleSheet>'
     )
     content_types_xml = (
@@ -573,7 +574,7 @@ def export_big_sheet_to_small(big_xlsx: str, sheet_name: str, dest_xlsx: str) ->
         '<Default Extension="xml" ContentType="application/xml"/>'
         '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
         '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
-        '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.sharedStrings+xml"/>'
+        '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
         '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
         '</Types>'
     )
@@ -604,6 +605,9 @@ def export_big_sheet_to_small(big_xlsx: str, sheet_name: str, dest_xlsx: str) ->
             bad = check_z.testzip()
             if bad is not None:
                 raise RuntimeError(f"Zip CRC 校验失败: {bad}")
+        ooxml_errs = validate_xlsx_ooxml(tmp_path, expect_zero_formulas=True)
+        if ooxml_errs:
+            raise RuntimeError("导出小表 OOXML 自检失败: " + "; ".join(ooxml_errs[:5]))
         os.replace(tmp_path, dest_xlsx)
     finally:
         if os.path.exists(tmp_path):
@@ -621,6 +625,98 @@ def export_big_sheet_to_small(big_xlsx: str, sheet_name: str, dest_xlsx: str) ->
         "shared_strings": len(sst_out),
         "formulas_written": 0,
     }
+
+
+def validate_xlsx_ooxml(xlsx_path: str, expect_zero_formulas: bool = False) -> list[str]:
+    """校验 .xlsx 的 OOXML 结构完整性（拦截 mc:Ignorable 缺命名空间、ContentType 错写、sharedStrings 错位、公式残留）。"""
+    errors: list[str] = []
+    if not os.path.isfile(xlsx_path):
+        return [f"文件不存在: {xlsx_path}"]
+    ns = {"m": _NS_MAIN}
+    try:
+        with zipfile.ZipFile(xlsx_path, "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                errors.append(f"ZIP 损坏: {bad}")
+            names = zf.namelist()
+            if "[Content_Types].xml" not in names:
+                errors.append("缺少 [Content_Types].xml")
+            else:
+                ct = zf.read("[Content_Types].xml").decode("utf-8", errors="replace")
+                if "openxmlformats-officedocument.sharedStrings+xml" in ct:
+                    errors.append("[Content_Types].xml 中 sharedStrings 漏写 spreadsheetml.")
+
+            for n in names:
+                if not (n.endswith(".xml") or n.endswith(".rels")):
+                    continue
+                raw = zf.read(n).decode("utf-8", errors="replace")
+                try:
+                    ET.fromstring(raw)
+                except Exception as exc:
+                    errors.append(f"XML 解析失败({n}): {exc}")
+                    continue
+                if re.search(r"xmlns:ns\d+=", raw):
+                    errors.append(f"存在 ElementTree 自动前缀污染({n})")
+                m_ign = re.search(r'mc:Ignorable="([^"]+)"', raw)
+                if m_ign:
+                    for prefix in m_ign.group(1).split():
+                        if f"xmlns:{prefix}=" not in raw:
+                            errors.append(f"mc:Ignorable({n}) 引用未声明命名空间 '{prefix}'")
+
+            si_cnt: Optional[int] = None
+            sst_count_attr: Optional[str] = None
+            if "xl/sharedStrings.xml" in names:
+                sst = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                si_cnt = len(sst.findall("m:si", ns))
+                u_attr = sst.attrib.get("uniqueCount")
+                sst_count_attr = sst.attrib.get("count")
+                if u_attr is not None and int(u_attr) != si_cnt:
+                    errors.append(f"sharedStrings uniqueCount 不一致: attr={u_attr}, actual={si_cnt}")
+
+            total_s = 0
+            formula_cnt = 0
+            for n in names:
+                if not (n.startswith("xl/worksheets/sheet") and n.endswith(".xml")):
+                    continue
+                sh = ET.fromstring(zf.read(n))
+                prev_r = 0
+                seen_si: dict[str, str] = {}
+                for row in sh.findall(".//m:sheetData/m:row", ns):
+                    rn = int(row.attrib.get("r", "0"))
+                    if rn <= prev_r:
+                        errors.append(f"行号非递增({n}): {prev_r}->{rn}")
+                    prev_r = rn
+                    prev_c = 0
+                    for c in row.findall("m:c", ns):
+                        ref = c.attrib.get("r", "")
+                        m_ref = re.match(r"^([A-Z]+)(\d+)$", ref)
+                        if not m_ref or int(m_ref.group(2)) != rn:
+                            errors.append(f"单元格坐标异常({n}): row={rn}, ref={ref}")
+                        else:
+                            cnum = _col_to_index(m_ref.group(1))
+                            if cnum <= prev_c:
+                                errors.append(f"列序非递增({n}): {ref}")
+                            prev_c = cnum
+                        if c.attrib.get("t") == "s":
+                            total_s += 1
+                            v = c.find("m:v", ns)
+                            if si_cnt is None or v is None or v.text is None or not (0 <= int(v.text) < si_cnt):
+                                errors.append(f"sharedStrings 索引越界({n} {ref})")
+                        f_el = c.find("m:f", ns)
+                        if f_el is not None:
+                            formula_cnt += 1
+                            if f_el.attrib.get("t") == "shared" and "ref" in f_el.attrib and "si" in f_el.attrib:
+                                si_id = f_el.attrib["si"]
+                                if si_id in seen_si:
+                                    errors.append(f"共享公式 si 重复({n} {ref}): si={si_id}")
+                                seen_si[si_id] = ref
+            if sst_count_attr is not None and int(sst_count_attr) != total_s:
+                errors.append(f"sharedStrings count 不一致: attr={sst_count_attr}, actual={total_s}")
+            if expect_zero_formulas and formula_cnt > 0:
+                errors.append(f"导出小表残留公式: {formula_cnt} 处")
+    except Exception as exc:
+        errors.append(f"打开 ZIP 失败: {exc}")
+    return errors
 
 
 # ── Perforce UTF-8 Helpers ────────────────────────────────────
@@ -1293,6 +1389,13 @@ def run_pipeline_action(
                         work_selections[lp] = [p["sheet_name"] for p in probed]
 
         for big_path, sheet_names in work_selections.items():
+            big_ooxml_errs = validate_xlsx_ooxml(big_path, expect_zero_formulas=False)
+            if big_ooxml_errs:
+                msg = f"大表 OOXML 结构损坏({os.path.basename(big_path)}): " + "; ".join(big_ooxml_errs[:4])
+                result["fatal_errors"].append(msg)
+                log(f"[BLOCK] {msg}")
+                result["elapsed"] = round(time.time() - t0, 2)
+                return result
             touched_excels.append(big_path)
             probed_map = {p["sheet_name"]: p for p in probe_workbook(env, big_path)}
             for sname in sheet_names:
@@ -1398,6 +1501,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1 if res["stale"] else 0
 
     if args.cmd == "export-sheets":
+        big_ooxml_errs = validate_xlsx_ooxml(args.big, expect_zero_formulas=False)
+        if big_ooxml_errs:
+            print(json.dumps({"exported": [], "ooxml_errors": big_ooxml_errs}, ensure_ascii=False, indent=2))
+            return 1
         probed = probe_workbook(env, args.big)
         wanted = set(args.sheets) if args.sheets else {p["sheet_name"] for p in probed}
         exported = []
