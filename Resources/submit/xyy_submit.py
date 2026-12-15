@@ -27,6 +27,11 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Optional
 
+_RESOURCES_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _RESOURCES_DIR not in sys.path:
+    sys.path.insert(0, _RESOURCES_DIR)
+import p4_helper
+
 
 SUBMIT_TOOL_TAG = "[Submit By SubmitTool]"
 
@@ -36,16 +41,30 @@ CUSTOM_PRESET_PATH = os.path.join(APP_SUPPORT_DIR, "submit_reconcile_custom.json
 LOCAL_SUBMIT_CONFIG_PATH = os.path.join(APP_SUPPORT_DIR, "submit_config.json")
 
 
-def resolve_submit_workspace(candidate: str = "") -> str:
+def resolve_submit_workspace(
+    candidate: str = "",
+    port: Optional[str] = None,
+    user: Optional[str] = None,
+    client: Optional[str] = None,
+) -> str:
     """Resolve P4 workspace root from explicit arg, env, or `p4 info` clientRoot."""
     for raw in (candidate, os.environ.get("XYY_WORKSPACE", "")):
         p = os.path.normpath((raw or "").strip()) if (raw or "").strip() else ""
         if p and os.path.isdir(p):
             return p
     try:
+        cfg = p4_helper.resolve_p4_config(port=port, user=user, client=client)
+        env = p4_helper.build_p4_env(
+            port=cfg["port"],
+            user=cfg["user"],
+            client=cfg["client"],
+            password=cfg["password"],
+            binary=cfg["binary"],
+        )
+        cmd = [cfg["binary"]] + p4_helper.global_p4_flags(cfg["port"], cfg["user"], cfg["client"]) + ["info"]
         out = subprocess.check_output(
-            [find_p4_binary(), "info"],
-            env=_extended_path_env(),
+            cmd,
+            env=env,
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5,
@@ -287,33 +306,18 @@ def start_stdin_control_listener(fence: SubmitControlFence, emitter: EventEmitte
 # ---------------------------------------------------------------------------
 
 def _extended_path_env() -> dict[str, str]:
-    env = os.environ.copy()
-    home = os.path.expanduser("~")
-    extra = [
-        os.path.join(home, ".local", "bin"),
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-    ]
-    old = env.get("PATH", "")
-    merged = [p for p in extra if p] + ([old] if old else [])
-    env["PATH"] = ":".join(merged)
-    env["LANG"] = env.get("LANG") or "en_US.UTF-8"
-    env["LC_ALL"] = env.get("LC_ALL") or "en_US.UTF-8"
-    return env
+    cfg = p4_helper.resolve_p4_config()
+    return p4_helper.build_p4_env(
+        port=cfg["port"],
+        user=cfg["user"],
+        client=cfg["client"],
+        password=cfg["password"],
+        binary=cfg["binary"],
+    )
 
 
 def find_p4_binary() -> str:
-    for c in (
-        shutil.which("p4"),
-        "/usr/local/bin/p4",
-        "/opt/homebrew/bin/p4",
-        "/usr/bin/p4",
-    ):
-        if c and os.path.isfile(c):
-            return c
-    return "p4"
+    return p4_helper.find_p4_binary()
 
 
 class P4Error(RuntimeError):
@@ -326,8 +330,44 @@ class P4Runner:
     p4port: Optional[str] = None
     p4user: Optional[str] = None
     p4client: Optional[str] = None
-    p4bin: str = field(default_factory=find_p4_binary)
-    env: dict[str, str] = field(default_factory=_extended_path_env)
+    p4password: Optional[str] = None
+    p4bin: str = ""
+    env: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        cfg = p4_helper.resolve_p4_config(
+            port=self.p4port,
+            user=self.p4user,
+            client=self.p4client,
+            password=self.p4password,
+            binary=self.p4bin or None,
+        )
+        self.p4bin = cfg["binary"]
+        self.p4port = cfg["port"] or None
+        self.p4user = cfg["user"] or None
+        self.p4client = cfg["client"] or None
+        self.p4password = cfg["password"] or None
+        self.env = p4_helper.build_p4_env(
+            base_env=self.env or None,
+            port=self.p4port or "",
+            user=self.p4user or "",
+            client=self.p4client or "",
+            password=self.p4password or "",
+            binary=self.p4bin,
+        )
+
+    def _try_auto_login(self) -> bool:
+        if not self.p4password:
+            return False
+        ok, _ = p4_helper.try_auto_login(
+            binary=self.p4bin,
+            env=self.env,
+            port=self.p4port or "",
+            user=self.p4user or "",
+            password=self.p4password,
+            workspace=self.workspace,
+        )
+        return ok
 
     def _base_cmd(self, json_mode: bool = True, ztag: bool = True) -> list[str]:
         cmd = [self.p4bin]
@@ -350,6 +390,7 @@ class P4Runner:
         arg_file_lines: Optional[list[str]] = None,
         timeout: Optional[int] = 60,
         allow_fail: bool = False,
+        _retried_auth: bool = False,
     ) -> list[dict[str, Any]]:
         tmp_path: Optional[str] = None
         try:
@@ -390,7 +431,7 @@ class P4Runner:
                         pass
                 text_errors.append(s)
 
-            if proc.returncode != 0 and not allow_fail:
+            if proc.returncode != 0:
                 msg_parts = []
                 for rec in records:
                     if rec.get("severity", 0) >= 3 and rec.get("data"):
@@ -399,7 +440,18 @@ class P4Runner:
                     msg_parts.append(err_txt)
                 if text_errors:
                     msg_parts.extend(text_errors[:5])
-                raise P4Error("\n".join(msg_parts) or f"p4 {args[0]} exit={proc.returncode}")
+                joined_err = "\n".join(msg_parts)
+                if not _retried_auth and self.p4password and p4_helper.is_p4_auth_error(joined_err):
+                    if self._try_auto_login():
+                        return self.run_json(
+                            args,
+                            arg_file_lines=arg_file_lines,
+                            timeout=timeout,
+                            allow_fail=allow_fail,
+                            _retried_auth=True,
+                        )
+                if not allow_fail:
+                    raise P4Error(joined_err or f"p4 {args[0]} exit={proc.returncode}")
 
             return records
         finally:
@@ -413,10 +465,12 @@ class P4Runner:
         self,
         args: list[str],
         arg_file_lines: Optional[list[str]] = None,
+        _retried_auth: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """Stream `p4 -Mj -ztag` records line-by-line with no wall-clock timeout."""
         tmp_path: Optional[str] = None
         proc: Optional[subprocess.Popen[bytes]] = None
+        retry_auth_msg = ""
         try:
             cmd = self._base_cmd(json_mode=True, ztag=True)
             if arg_file_lines is not None:
@@ -436,19 +490,34 @@ class P4Runner:
                 stderr=subprocess.STDOUT,
             )
             assert proc.stdout is not None
+            yielded_any = False
             for raw_bytes in proc.stdout:
                 s = raw_bytes.decode("utf-8", errors="replace").strip()
                 if not s:
                     continue
+                obj: Optional[dict[str, Any]] = None
                 if s.startswith("{"):
                     try:
-                        obj = json.loads(s)
-                        if isinstance(obj, dict):
-                            yield obj
-                            continue
+                        parsed = json.loads(s)
+                        if isinstance(parsed, dict):
+                            obj = parsed
                     except Exception:
                         pass
-                yield {"data": s, "severity": 3}
+                if obj is None:
+                    obj = {"data": s, "severity": 3}
+
+                if (
+                    not yielded_any
+                    and not _retried_auth
+                    and self.p4password
+                    and obj.get("data")
+                    and p4_helper.is_p4_auth_error(str(obj.get("data", "")))
+                ):
+                    retry_auth_msg = str(obj.get("data", "")).strip()
+                    break
+
+                yielded_any = True
+                yield obj
             proc.wait()
         finally:
             if proc is not None and proc.poll() is None:
@@ -463,6 +532,20 @@ class P4Runner:
                 except OSError:
                     pass
 
+        if retry_auth_msg:
+            ok, login_err = p4_helper.try_auto_login(
+                binary=self.p4bin,
+                env=self.env,
+                port=self.p4port or "",
+                user=self.p4user or "",
+                password=self.p4password or "",
+                workspace=self.workspace,
+            )
+            if ok:
+                yield from self.run_json_stream(args, arg_file_lines=arg_file_lines, _retried_auth=True)
+            else:
+                yield {"data": login_err or retry_auth_msg, "severity": 3}
+
     def run_text(
         self,
         args: list[str],
@@ -470,6 +553,7 @@ class P4Runner:
         arg_file_lines: Optional[list[str]] = None,
         timeout: int = 120,
         allow_fail: bool = False,
+        _retried_auth: bool = False,
     ) -> tuple[int, str, str]:
         tmp_path: Optional[str] = None
         try:
@@ -494,8 +578,20 @@ class P4Runner:
             )
             out_txt = proc.stdout.decode("utf-8", errors="replace")
             err_txt = proc.stderr.decode("utf-8", errors="replace")
-            if proc.returncode != 0 and not allow_fail:
-                raise P4Error(err_txt.strip() or out_txt.strip() or f"p4 {' '.join(args)} failed ({proc.returncode})")
+            if proc.returncode != 0:
+                combined = (err_txt + "\n" + out_txt).strip()
+                if not _retried_auth and self.p4password and p4_helper.is_p4_auth_error(combined):
+                    if self._try_auto_login():
+                        return self.run_text(
+                            args,
+                            stdin_text=stdin_text,
+                            arg_file_lines=arg_file_lines,
+                            timeout=timeout,
+                            allow_fail=allow_fail,
+                            _retried_auth=True,
+                        )
+                if not allow_fail:
+                    raise P4Error(err_txt.strip() or out_txt.strip() or f"p4 {' '.join(args)} failed ({proc.returncode})")
             return proc.returncode, out_txt, err_txt
         finally:
             if tmp_path and os.path.exists(tmp_path):
@@ -1794,6 +1890,7 @@ def cmd_sync_paths(
 
     norm_root = os.path.normpath(client_root).rstrip("/")
     total = len(sync_targets)
+    auth_err_msg = ""
     for idx, target in enumerate(sync_targets, 1):
         short_target = target[len(norm_root) + 1 :] if norm_root and target.startswith(norm_root + "/") else target
         emitter.log("INFO", f"[{idx}/{total}] 拉新 {short_target}…")
@@ -1808,9 +1905,26 @@ def cmd_sync_paths(
                 low = msg.lower()
                 if not msg or "up-to-date" in low or "not in client view" in low:
                     continue
+                if p4_helper.is_p4_auth_error(msg):
+                    auth_err_msg = msg
+                    break
                 warnings.append(msg)
                 raw_warning_msgs.append(msg)
                 emitter.log("WARN", msg)
+        if auth_err_msg:
+            fail_msg = f"P4 认证失败（{auth_err_msg}）。请在 Helper「设置 → Perforce」中检查用户名与密码。"
+            emitter.log("FAIL", fail_msg)
+            res = {
+                "success": False,
+                "updated_count": len(updated),
+                "updated_sample": updated[:50],
+                "warnings": [auth_err_msg],
+                "conflict_files": [],
+                "message": fail_msg,
+                "error": fail_msg,
+            }
+            emitter.emit("result", **res)
+            return res
 
     conflict_files: list[dict[str, Any]] = []
     if raw_warning_msgs:
@@ -2481,7 +2595,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_sub.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
-    resolved_ws = resolve_submit_workspace(args.workspace)
+    resolved_ws = resolve_submit_workspace(
+        args.workspace,
+        port=args.port or None,
+        user=args.user or None,
+        client=args.client or None,
+    )
     p4 = P4Runner(
         workspace=resolved_ws,
         p4port=args.port or None,

@@ -296,13 +296,27 @@ struct PerforceSettings: View {
         Card(title: "连接", icon: "network") {
             MiniButton(icon: "arrow.clockwise", help: "重新读取") { state.refreshP4() }
         } content: {
-            PathRow(label: "p4 程序", path: $state.p4Binary, kind: .file, placeholder: "/usr/local/bin/p4")
+            PathRow(label: "p4 程序", path: $state.p4Binary, kind: .file,
+                    placeholder: P4Runtime.bundledBinaryPath() != nil ? "留空即使用 App 内置 p4（免外部安装）" : "/usr/local/bin/p4")
+            if P4Runtime.bundledBinaryPath() != nil {
+                HStack(spacing: 6) {
+                    Spacer().frame(width: 96)
+                    if P4Runtime.isUsingBundled(configured: state.p4Binary) {
+                        Pill(text: "已启用 App 内置 p4（免外部安装）", color: .green)
+                    } else {
+                        Pill(text: "使用自定义 p4", color: .secondary)
+                        Button("恢复内置") { state.p4Binary = "" }
+                            .controlSize(.mini)
+                    }
+                    Spacer()
+                }
+            }
             field("服务器", text: $state.p4Port, placeholder: "host:1666")
             field("Workspace", text: $state.p4Client, placeholder: "MyMacWorkspace")
-            field("用户", text: $state.p4User, placeholder: "留空则读 ~/.p4tickets")
+            field("用户", text: $state.p4User, placeholder: "P4 用户名")
             HStack(spacing: 8) {
                 label("密码")
-                SecureField("用 ticket 登录可留空", text: $state.p4Password)
+                SecureField("填入即可脱离外部 p4 login（推荐）", text: $state.p4Password)
                     .font(Theme.mono)
                     .textFieldStyle(.roundedBorder)
             }
@@ -319,6 +333,10 @@ struct PerforceSettings: View {
                     if !state.p4Env.serverAddress.isEmpty {
                         Pill(text: state.p4Env.serverAddress)
                     }
+                    Pill(
+                        text: state.p4Password.isEmpty ? "依赖外部 ticket" : "内置凭据直连",
+                        color: state.p4Password.isEmpty ? .orange : .green
+                    )
                     Spacer()
                 }
             }

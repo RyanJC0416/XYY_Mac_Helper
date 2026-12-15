@@ -431,10 +431,12 @@ final class SubmitBridge {
             checkServer: checkServer
         ) + subcommandArgs
 
+        let procEnv = P4Runtime.processEnvironment(port: port, client: client, user: user)
         let outData = try await Task.detached(priority: .userInitiated) { () -> Data in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             proc.arguments = args
+            proc.environment = procEnv
             let outPipe = Pipe()
             let errPipe = Pipe()
             let nullIn = Pipe()
@@ -483,10 +485,12 @@ final class SubmitBridge {
             checkServer: checkServer
         ) + subcommandArgs
 
+        let procEnv = P4Runtime.processEnvironment(port: port, client: client, user: user)
         return await Task.detached(priority: .userInitiated) { [weak self] () -> Int32 in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             proc.arguments = args
+            proc.environment = procEnv
             let inPipe = Pipe()
             let outPipe = Pipe()
             proc.standardInput = inPipe

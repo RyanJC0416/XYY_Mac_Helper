@@ -69,6 +69,15 @@ struct SubmitView: View {
         state.resolvedWorkspaceRoot()
     }
 
+    private var effectivePort: String? {
+        if !activePort.isEmpty { return activePort }
+        return state.p4Port.isEmpty ? nil : state.p4Port
+    }
+
+    private var effectiveUser: String? {
+        state.p4User.isEmpty ? nil : state.p4User
+    }
+
     private var activeClientOverride: String? {
         state.p4Client.isEmpty ? nil : state.p4Client
     }
@@ -156,6 +165,9 @@ struct SubmitView: View {
         .onChange(of: state.submitLogStore.syncConflicts) { _, newConflicts in
             selectedSyncConflicts = Set(newConflicts.filter { !$0.is_opened }.map(\.id))
         }
+        .onChange(of: state.p4Port) { _, newPort in
+            if !newPort.isEmpty { activePort = newPort }
+        }
     }
 
     // MARK: - 顶栏（统一 HIGPageHeader）
@@ -163,7 +175,7 @@ struct SubmitView: View {
     private var topHeaderBar: some View {
         HIGPageHeader(
             title: "提交工具",
-            subtitle: info.map { "\($0.p4user) @ \($0.p4client)" } ?? "原生 P4 CLI · CheckServer 预检 · 一致性守卫",
+            subtitle: info.map { "\($0.p4user) @ \($0.p4client)" } ?? "内置 P4 · CheckServer 预检 · 一致性守卫",
             icon: "paperplane.fill",
             iconColor: .blue
         ) {
@@ -1022,7 +1034,8 @@ struct SubmitView: View {
     private func refreshAll() {
         loadingInfo = true
         bannerError = nil
-        let portArg = activePort.isEmpty ? nil : activePort
+        let portArg = effectivePort
+        let userArg = effectiveUser
         let csArg = activeCheckServer.isEmpty ? nil : activeCheckServer
         Task {
             do {
@@ -1030,6 +1043,7 @@ struct SubmitView: View {
                     SubmitInfoResult.self,
                     workspace: workspaceRoot,
                     port: portArg,
+                    user: userArg,
                     client: activeClientOverride,
                     checkServer: csArg,
                     subcommandArgs: ["info", "--json"]
@@ -1047,6 +1061,7 @@ struct SubmitView: View {
                     SubmitCLListResult.self,
                     workspace: workspaceRoot,
                     port: portArg,
+                    user: userArg,
                     client: activeClientOverride,
                     checkServer: csArg,
                     subcommandArgs: ["list-cls", "--json"]
@@ -1074,7 +1089,8 @@ struct SubmitView: View {
 
     private func loadCLDetail(_ cl: String) {
         loadingDetail = true
-        let portArg = activePort.isEmpty ? nil : activePort
+        let portArg = effectivePort
+        let userArg = effectiveUser
         let csArg = activeCheckServer.isEmpty ? nil : activeCheckServer
         Task {
             do {
@@ -1082,6 +1098,7 @@ struct SubmitView: View {
                     SubmitCLDetail.self,
                     workspace: workspaceRoot,
                     port: portArg,
+                    user: userArg,
                     client: activeClientOverride,
                     checkServer: csArg,
                     subcommandArgs: ["cl-detail", "--cl", cl, "--json"]
@@ -1103,7 +1120,8 @@ struct SubmitView: View {
                 let res = try await state.submitBridge.runJSON(
                     SubmitActionResult.self,
                     workspace: workspaceRoot,
-                    port: activePort.isEmpty ? nil : activePort,
+                    port: effectivePort,
+                    user: effectiveUser,
                     client: activeClientOverride,
                     subcommandArgs: ["create-cl", "--desc", desc, "--json"]
                 )
@@ -1130,7 +1148,8 @@ struct SubmitView: View {
                 let res = try await state.submitBridge.runJSON(
                     SubmitActionResult.self,
                     workspace: workspaceRoot,
-                    port: activePort.isEmpty ? nil : activePort,
+                    port: effectivePort,
+                    user: effectiveUser,
                     client: activeClientOverride,
                     subcommandArgs: ["update-desc", "--cl", cl, "--desc", desc, "--json"]
                 )
@@ -1149,7 +1168,8 @@ struct SubmitView: View {
                 let res = try await state.submitBridge.runJSON(
                     SubmitActionResult.self,
                     workspace: workspaceRoot,
-                    port: activePort.isEmpty ? nil : activePort,
+                    port: effectivePort,
+                    user: effectiveUser,
                     client: activeClientOverride,
                     subcommandArgs: ["delete-cl", "--cl", cl, "--delete-shelf", "--json"]
                 )
@@ -1172,7 +1192,8 @@ struct SubmitView: View {
                 let res = try await state.submitBridge.runJSON(
                     SubmitActionResult.self,
                     workspace: workspaceRoot,
-                    port: activePort.isEmpty ? nil : activePort,
+                    port: effectivePort,
+                    user: effectiveUser,
                     client: activeClientOverride,
                     subcommandArgs: ["move-files", "--target-cl", target, "--files-json", jsonPath, "--json"]
                 )
@@ -1191,7 +1212,8 @@ struct SubmitView: View {
                 let res = try await state.submitBridge.runJSON(
                     SubmitActionResult.self,
                     workspace: workspaceRoot,
-                    port: activePort.isEmpty ? nil : activePort,
+                    port: effectivePort,
+                    user: effectiveUser,
                     client: activeClientOverride,
                     subcommandArgs: ["revert-files", "--cl", cl, "--unchanged-only", "--json"]
                 )
@@ -1213,7 +1235,8 @@ struct SubmitView: View {
                 let res = try await state.submitBridge.runJSON(
                     SubmitActionResult.self,
                     workspace: workspaceRoot,
-                    port: activePort.isEmpty ? nil : activePort,
+                    port: effectivePort,
+                    user: effectiveUser,
                     client: activeClientOverride,
                     subcommandArgs: ["revert-files", "--cl", cl, "--files-json", jsonPath, "--json"]
                 )
@@ -1235,7 +1258,8 @@ struct SubmitView: View {
                 let res = try await state.submitBridge.runJSON(
                     SubmitActionResult.self,
                     workspace: workspaceRoot,
-                    port: activePort.isEmpty ? nil : activePort,
+                    port: effectivePort,
+                    user: effectiveUser,
                     client: activeClientOverride,
                     subcommandArgs: args
                 )
@@ -1259,7 +1283,8 @@ struct SubmitView: View {
         Task {
             let _ = await state.submitBridge.runStream(
                 workspace: workspaceRoot,
-                port: activePort.isEmpty ? nil : activePort,
+                port: effectivePort,
+                user: effectiveUser,
                 client: activeClientOverride,
                 checkServer: activeCheckServer.isEmpty ? nil : activeCheckServer,
                 subcommandArgs: args,
@@ -1279,7 +1304,8 @@ struct SubmitView: View {
                 let res = try await state.submitBridge.runJSON(
                     SubmitReconcilePreviewResult.self,
                     workspace: workspaceRoot,
-                    port: activePort.isEmpty ? nil : activePort,
+                    port: effectivePort,
+                    user: effectiveUser,
                     client: activeClientOverride,
                     subcommandArgs: ["reconcile-preview", "--preset", preset, "--json"]
                 )
@@ -1307,7 +1333,8 @@ struct SubmitView: View {
                 let res = try await state.submitBridge.runJSON(
                     SubmitActionResult.self,
                     workspace: workspaceRoot,
-                    port: activePort.isEmpty ? nil : activePort,
+                    port: effectivePort,
+                    user: effectiveUser,
                     client: activeClientOverride,
                     subcommandArgs: ["reconcile-apply", "--target-cl", target, "--new-desc", desc, "--files-json", jsonPath, "--json"]
                 )
@@ -1332,7 +1359,8 @@ struct SubmitView: View {
         Task {
             let _ = await state.submitBridge.runStream(
                 workspace: workspaceRoot,
-                port: activePort.isEmpty ? nil : activePort,
+                port: effectivePort,
+                user: effectiveUser,
                 client: activeClientOverride,
                 checkServer: activeCheckServer.isEmpty ? nil : activeCheckServer,
                 subcommandArgs: args,
@@ -1360,7 +1388,8 @@ struct SubmitView: View {
                 let res = try await state.submitBridge.runJSON(
                     SubmitSyncForceResult.self,
                     workspace: workspaceRoot,
-                    port: activePort.isEmpty ? nil : activePort,
+                    port: effectivePort,
+                    user: effectiveUser,
                     client: activeClientOverride,
                     subcommandArgs: subArgs
                 )
@@ -1416,7 +1445,8 @@ struct SubmitView: View {
                 let res = try await state.submitBridge.runJSON(
                     SubmitActionResult.self,
                     workspace: workspaceRoot,
-                    port: activePort.isEmpty ? nil : activePort,
+                    port: effectivePort,
+                    user: effectiveUser,
                     client: activeClientOverride,
                     subcommandArgs: ["reconcile-apply", "--target-cl", target, "--new-desc", desc, "--files-json", jsonPath, "--json"]
                 )

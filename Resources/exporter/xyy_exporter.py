@@ -25,6 +25,11 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Callable, Optional
 
+_RESOURCES_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _RESOURCES_DIR not in sys.path:
+    sys.path.insert(0, _RESOURCES_DIR)
+import p4_helper
+
 BIN_FILES = ["data.bytes", "lan_chinese.bytes", "lan_english.bytes"]
 _NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -56,15 +61,7 @@ def _extended_path_env() -> dict[str, str]:
 
 
 def _find_p4_binary() -> str:
-    for c in (
-        shutil.which("p4"),
-        "/opt/homebrew/bin/p4",
-        "/usr/local/bin/p4",
-        "/usr/bin/p4",
-    ):
-        if c and os.path.isfile(c):
-            return c
-    return "p4"
+    return p4_helper.find_p4_binary()
 
 
 def resolve_env(workspace: Optional[str] = None) -> dict[str, str]:
@@ -79,9 +76,19 @@ def resolve_env(workspace: Optional[str] = None) -> dict[str, str]:
     # Fallback: ask `p4 info` for Client root
     if not any(os.path.isdir(os.path.join(c, "client", "dev", "design")) for c in candidates):
         try:
+            cfg = p4_helper.resolve_p4_config()
+            p4_env = p4_helper.build_p4_env(
+                base_env=_extended_path_env(),
+                port=cfg["port"],
+                user=cfg["user"],
+                client=cfg["client"],
+                password=cfg["password"],
+                binary=cfg["binary"],
+            )
+            cmd = [cfg["binary"]] + p4_helper.global_p4_flags(cfg["port"], cfg["user"], cfg["client"]) + ["info"]
             out = subprocess.check_output(
-                [_find_p4_binary(), "info"],
-                env=_extended_path_env(),
+                cmd,
+                env=p4_env,
                 stdin=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,
@@ -721,14 +728,28 @@ def validate_xlsx_ooxml(xlsx_path: str, expect_zero_formulas: bool = False) -> l
 
 # ── Perforce UTF-8 Helpers ────────────────────────────────────
 
-def _run_p4(ws_root: str, args: list[str], stdin_text: Optional[str] = None, timeout: int = 60) -> tuple[int, str, str]:
-    p4_bin = _find_p4_binary()
-    cmd = [p4_bin, "-d", ws_root, "-C", "utf8"] + args
+def _run_p4(
+    ws_root: str,
+    args: list[str],
+    stdin_text: Optional[str] = None,
+    timeout: int = 60,
+    _retried_auth: bool = False,
+) -> tuple[int, str, str]:
+    cfg = p4_helper.resolve_p4_config()
+    p4_env = p4_helper.build_p4_env(
+        base_env=_extended_path_env(),
+        port=cfg["port"],
+        user=cfg["user"],
+        client=cfg["client"],
+        password=cfg["password"],
+        binary=cfg["binary"],
+    )
+    cmd = [cfg["binary"], "-d", ws_root] + p4_helper.global_p4_flags(cfg["port"], cfg["user"], cfg["client"]) + args
     run_kwargs = dict(
         capture_output=True,
         encoding="utf-8",
         errors="replace",
-        env=_extended_path_env(),
+        env=p4_env,
         timeout=timeout,
     )
     if stdin_text is not None:
@@ -736,6 +757,22 @@ def _run_p4(ws_root: str, args: list[str], stdin_text: Optional[str] = None, tim
     else:
         run_kwargs["stdin"] = subprocess.DEVNULL
     proc = subprocess.run(cmd, **run_kwargs)
+    if (
+        proc.returncode != 0
+        and not _retried_auth
+        and cfg["password"]
+        and p4_helper.is_p4_auth_error(proc.stderr + "\n" + proc.stdout)
+    ):
+        ok, _ = p4_helper.try_auto_login(
+            binary=cfg["binary"],
+            env=p4_env,
+            port=cfg["port"],
+            user=cfg["user"],
+            password=cfg["password"],
+            workspace=ws_root,
+        )
+        if ok:
+            return _run_p4(ws_root, args, stdin_text=stdin_text, timeout=timeout, _retried_auth=True)
     return proc.returncode, proc.stdout, proc.stderr
 
 

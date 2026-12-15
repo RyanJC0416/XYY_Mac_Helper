@@ -2,9 +2,12 @@ import Foundation
 
 /// 新同事第一次打开时自动补全的配置。只填空字段，绝不覆盖用户已填的值。
 enum AutoDetect {
-    /// p4 可执行文件
+    /// p4 可执行文件：优先 App 内置 p4，其次系统安装路径
     static func p4Binary() -> String? {
-        for p in ["/usr/local/bin/p4", "/opt/homebrew/bin/p4", "/usr/bin/p4"]
+        if let bundled = P4Runtime.bundledBinaryPath() {
+            return bundled
+        }
+        for p in P4Runtime.systemCandidatePaths
         where FileManager.default.isExecutableFile(atPath: p) {
             return p
         }

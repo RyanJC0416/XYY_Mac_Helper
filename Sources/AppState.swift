@@ -168,6 +168,10 @@ final class AppState: ObservableObject {
         self.unityEditorBinary = d.string(forKey: DefaultsKey.unityEditorBinary) ?? ""
         self.defaultChangelist = d.string(forKey: DefaultsKey.defaultChangelist) ?? ""
         self.p4Password = d.string(forKey: DefaultsKey.p4Password) ?? ""
+        // 旧版本曾自动将 /usr/local/bin/p4 写入偏好；当 App 已内置 p4 时平滑切回内置（留空表示自动使用内置）
+        if P4Runtime.bundledBinaryPath() != nil, P4Runtime.systemCandidatePaths.contains(self.p4Binary) {
+            self.p4Binary = ""
+        }
         autoFillMissingSettings()
         upgradeRunningWatchdogIfNeeded()
         startBackgroundRefresh()
@@ -719,24 +723,26 @@ final class AppState: ObservableObject {
     }
     /// 新同事第一次打开：p4 / 工程 / Unity 路径都是空的。能探测的先填上，只填空字段。
     func autoFillMissingSettings() {
-        let needs = p4Binary.isEmpty || p4Port.isEmpty || p4Client.isEmpty || unityProjectPath.isEmpty || unityEditorBinary.isEmpty
+        let hasBundledP4 = P4Runtime.bundledBinaryPath() != nil
+        let needs = (!hasBundledP4 && p4Binary.isEmpty) || p4Port.isEmpty || p4Client.isEmpty || unityProjectPath.isEmpty || unityEditorBinary.isEmpty
         guard needs else { return }
         let cur = (p4Binary, p4Port, p4Client, p4User, unityProjectPath, unityEditorBinary)
         Task.detached(priority: .utility) {
             var bin = cur.0, port = cur.1, client = cur.2, user = cur.3, project = cur.4, editor = cur.5
-            if bin.isEmpty, let b = AutoDetect.p4Binary() { bin = b }
-            if !bin.isEmpty, port.isEmpty || client.isEmpty || user.isEmpty {
-                let s = AutoDetect.p4Settings(binary: bin)
+            let probeBin = P4Runtime.resolveBinary(configured: bin)
+            if !hasBundledP4, bin.isEmpty, let b = AutoDetect.p4Binary() { bin = b }
+            if FileManager.default.isExecutableFile(atPath: probeBin), port.isEmpty || client.isEmpty || user.isEmpty {
+                let s = AutoDetect.p4Settings(binary: probeBin)
                 if port.isEmpty, let v = s.port { port = v }
                 if client.isEmpty, let v = s.client { client = v }
                 if user.isEmpty, let v = s.user { user = v }
             }
-            if project.isEmpty, !bin.isEmpty,
-               let p = AutoDetect.unityProject(binary: bin, port: port, client: client, user: user) { project = p }
+            if project.isEmpty, FileManager.default.isExecutableFile(atPath: probeBin),
+               let p = AutoDetect.unityProject(binary: probeBin, port: port, client: client, user: user) { project = p }
             if editor.isEmpty, !project.isEmpty, let e = AutoDetect.unityEditor(forProject: project) { editor = e }
             let r = (bin, port, client, user, project, editor)
             await MainActor.run {
-                if self.p4Binary.isEmpty { self.p4Binary = r.0 }
+                if !hasBundledP4, self.p4Binary.isEmpty { self.p4Binary = r.0 }
                 if self.p4Port.isEmpty { self.p4Port = r.1 }
                 if self.p4Client.isEmpty { self.p4Client = r.2 }
                 if self.p4User.isEmpty { self.p4User = r.3 }

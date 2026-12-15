@@ -164,10 +164,12 @@ final class PspBridge: @unchecked Sendable {
             throw NSError(domain: "XYYPsp", code: 1, userInfo: [NSLocalizedDescriptionKey: "App 包内缺少 psp/xyy_psp.py"])
         }
         let args = ["-u", script, "--workspace", workspace] + subcommandArgs
+        let procEnv = P4Runtime.processEnvironment()
         let outData: Data = try await Task.detached(priority: .userInitiated) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             proc.arguments = args
+            proc.environment = procEnv
             let outPipe = Pipe()
             let errPipe = Pipe()
             proc.standardInput = FileHandle.nullDevice
@@ -202,10 +204,12 @@ final class PspBridge: @unchecked Sendable {
             return 1
         }
         let args = ["-u", script, "--workspace", workspace] + subcommandArgs
+        let procEnv = P4Runtime.processEnvironment()
         return await Task.detached(priority: .userInitiated) { [weak self] () -> Int32 in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             proc.arguments = args
+            proc.environment = procEnv
             let outPipe = Pipe()
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = outPipe

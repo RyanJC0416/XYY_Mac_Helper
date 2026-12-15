@@ -4,6 +4,7 @@
 # Build artifacts (root only — release/ is tracked)
 /GpuSafeGuard.app/
 /XYY_Mac_Helper.app/
+/Resources/bin/
 /Resources/bincmd/
 
 # Runtime data

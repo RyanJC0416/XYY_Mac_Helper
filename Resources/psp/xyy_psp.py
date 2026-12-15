@@ -30,6 +30,11 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional
 
+_RESOURCES_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _RESOURCES_DIR not in sys.path:
+    sys.path.insert(0, _RESOURCES_DIR)
+import p4_helper
+
 
 APP_SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/XYY_Mac_Helper")
 PSP_STATE_DIR = os.path.join(APP_SUPPORT_DIR, "psp")
@@ -366,16 +371,11 @@ def _detect_local_ip(target_ip: str = "") -> str:
 
 
 def _resolve_p4_user() -> str:
-    p4user = (os.environ.get("P4USER") or "").strip()
-    if p4user:
-        return p4user
+    cfg = p4_helper.resolve_p4_config()
+    if cfg["user"]:
+        return cfg["user"]
     try:
-        p4bin = shutil.which("p4")
-        if not p4bin:
-            for cand in ("/opt/homebrew/bin/p4", "/usr/local/bin/p4"):
-                if os.path.isfile(cand):
-                    p4bin = cand
-                    break
+        p4bin = cfg["binary"]
         if p4bin and os.path.isfile(p4bin):
             out = subprocess.check_output(
                 [p4bin, "set", "-q", "P4USER"],

@@ -141,10 +141,12 @@ enum ExporterBridge {
         }
         args.append(contentsOf: ["scan", "--json"])
 
+        let procEnv = P4Runtime.processEnvironment()
         let data = try await Task.detached(priority: .userInitiated) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             proc.arguments = args
+            proc.environment = procEnv
             let outPipe = Pipe()
             let errPipe = Pipe()
             proc.standardOutput = outPipe
@@ -177,10 +179,12 @@ enum ExporterBridge {
         }
         args.append(contentsOf: subcommandArgs)
 
+        let procEnv = P4Runtime.processEnvironment()
         return try await Task.detached(priority: .userInitiated) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             proc.arguments = args
+            proc.environment = procEnv
 
             let pipe = Pipe()
             proc.standardOutput = pipe

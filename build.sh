@@ -34,6 +34,26 @@ echo "Copying Resources…"
 cp Resources/watchdog.sh.tmpl "$APP/Contents/Resources/"
 cp kill-unity.sh "$APP/Contents/Resources/"
 chmod +x "$APP/Contents/Resources/kill-unity.sh"
+if [ -f "Resources/p4_helper.py" ]; then
+  cp Resources/p4_helper.py "$APP/Contents/Resources/"
+fi
+
+# Bundle standalone arm64 p4 CLI inside App so colleagues need zero external p4 install
+P4_SRC=""
+for cand in "Resources/bin/p4" "/usr/local/bin/p4" "/opt/homebrew/bin/p4" "$(command -v p4 2>/dev/null || true)"; do
+  if [ -n "$cand" ] && [ -x "$cand" ] && file "$cand" 2>/dev/null | grep -q "arm64"; then
+    P4_SRC="$cand"
+    break
+  fi
+done
+if [ -n "$P4_SRC" ]; then
+  echo "Bundling arm64 p4 from ${P4_SRC}…"
+  mkdir -p "$APP/Contents/Resources/bin"
+  cp "$P4_SRC" "$APP/Contents/Resources/bin/p4"
+  chmod +x "$APP/Contents/Resources/bin/p4"
+else
+  echo "WARN: no arm64 p4 binary found to bundle (will fall back to system p4 at runtime)" >&2
+fi
 
 # Copy Unity injection templates (runtime GPU safe — flat templates/)
 if [ -d "Resources/patches" ]; then
@@ -83,7 +103,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key><string>XYY_Mac_Helper</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleShortVersionString</key><string>2.18.6</string>
+    <key>CFBundleShortVersionString</key><string>2.18.7</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
@@ -126,6 +146,9 @@ ditto --norsrc "$APP" "$STAGE_APP"
 xattr -cr "$STAGE_APP"
 if [ -f "$STAGE_APP/Contents/Resources/xyy-pinfo" ]; then
   codesign --force --sign - "$STAGE_APP/Contents/Resources/xyy-pinfo"
+fi
+if [ -f "$STAGE_APP/Contents/Resources/bin/p4" ]; then
+  codesign --force --sign - "$STAGE_APP/Contents/Resources/bin/p4"
 fi
 codesign --force --sign - \
   --identifier "$BUNDLE_ID" \

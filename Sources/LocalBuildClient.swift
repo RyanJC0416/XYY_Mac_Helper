@@ -258,10 +258,12 @@ final class LocalBuildBridge: @unchecked Sendable {
             throw NSError(domain: "XYYLocalBuild", code: 1, userInfo: [NSLocalizedDescriptionKey: "App 包内缺少 launcher/xyy_launcher.py"])
         }
         let args = ["-u", script, "--workspace", ""] + subcommandArgs
+        let procEnv = P4Runtime.processEnvironment()
         let outData: Data = try await Task.detached(priority: .userInitiated) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             proc.arguments = args
+            proc.environment = procEnv
             let outPipe = Pipe()
             let errPipe = Pipe()
             proc.standardInput = FileHandle.nullDevice
@@ -298,12 +300,14 @@ final class LocalBuildBridge: @unchecked Sendable {
             return generation
         }
         let args = ["-u", script, "--workspace", ""] + subcommandArgs
+        let procEnv = P4Runtime.processEnvironment()
         return await Task.detached(priority: .userInitiated) { [weak self] () -> Int32 in
             guard let self else { return 1 }
             let isCurrent: () -> Bool = { self.withLock { self.generation == myGen } }
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             proc.arguments = args
+            proc.environment = procEnv
             let outPipe = Pipe()
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = outPipe

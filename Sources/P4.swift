@@ -1,33 +1,92 @@
 import Foundation
 
-struct P4Manager {
-    let p4Binary: String
-    let p4Port: String
-    let p4Client: String
-    let p4User: String
-    let p4Password: String
-    let cwd: String?
+/// 统一管理 Helper 自带 `p4` 二进制、凭据环境与独立 `P4TICKETS` 隔离，
+/// 让全应用（P4Manager / 提交工具 / 导表 / 本地构建 / PSP）脱离外部 `p4` CLI 与外部登录态。
+enum P4Runtime {
+    static let systemCandidatePaths = [
+        "/usr/local/bin/p4",
+        "/opt/homebrew/bin/p4",
+        "/usr/bin/p4",
+    ]
 
-    private var p4Env: [String: String] {
-        var e = ProcessInfo.processInfo.environment
-        // GUI apps may have a truncated environment; backfill critical keys so p4 finds ~/.p4tickets etc.
-        if e["HOME"] == nil || e["HOME"]!.isEmpty { e["HOME"] = NSHomeDirectory() }
-        if e["PATH"] == nil || e["PATH"]!.isEmpty { e["PATH"] = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
-        if e["USER"] == nil || e["USER"]!.isEmpty { e["USER"] = NSUserName() }
-        if e["LOGNAME"] == nil || e["LOGNAME"]!.isEmpty { e["LOGNAME"] = NSUserName() }
-        if !p4Port.isEmpty { e["P4PORT"] = p4Port }
-        if !p4Client.isEmpty { e["P4CLIENT"] = p4Client }
-        // auto-detect P4USER from ~/.p4tickets if not manually set
-        let user = p4User.isEmpty ? Self.userFromTickets(for: p4Port) : p4User
-        if !user.isEmpty { e["P4USER"] = user }
-        if !p4Password.isEmpty { e["P4PASSWD"] = p4Password }
-        return e
+    private static let authErrorMarkers = [
+        "your session has expired",
+        "please login again",
+        "perforce password (p4passwd) invalid or unset",
+        "password not allowed at this server security level",
+        "password invalid",
+        "must login",
+    ]
+
+    /// App 包内（或源码开发态）自带的 arm64 `p4` 路径
+    static func bundledBinaryPath() -> String? {
+        let fm = FileManager.default
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("bin/p4").path,
+           fm.isExecutableFile(atPath: bundled) {
+            return bundled
+        }
+        let devFallback = FileManager.default.currentDirectoryPath + "/Resources/bin/p4"
+        if fm.isExecutableFile(atPath: devFallback) {
+            return devFallback
+        }
+        let appSupport = AppPaths.supportDir.appendingPathComponent("bin/p4").path
+        if fm.isExecutableFile(atPath: appSupport) {
+            return appSupport
+        }
+        return nil
     }
 
-    private static func userFromTickets(for p4Port: String) -> String {
+    /// 解析实际使用的 `p4` 可执行文件路径：
+    /// 1. 用户显式填写的自定义路径（非系统默认探测路径）
+    /// 2. App 内置 `bin/p4`（默认，免外部安装）
+    /// 3. 用户填写的系统路径或常见系统路径兜底
+    static func resolveBinary(configured: String = "") -> String {
+        let fm = FileManager.default
+        let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           !systemCandidatePaths.contains(trimmed),
+           fm.isExecutableFile(atPath: trimmed) {
+            return trimmed
+        }
+        if let bundled = bundledBinaryPath() {
+            return bundled
+        }
+        if !trimmed.isEmpty, fm.isExecutableFile(atPath: trimmed) {
+            return trimmed
+        }
+        for p in systemCandidatePaths where fm.isExecutableFile(atPath: p) {
+            return p
+        }
+        return trimmed.isEmpty ? "/usr/local/bin/p4" : trimmed
+    }
+
+    static func isUsingBundled(configured: String = "") -> Bool {
+        guard let bundled = bundledBinaryPath() else { return false }
+        return resolveBinary(configured: configured) == bundled
+    }
+
+    /// Helper 私有 ticket 文件路径（避免与外部 ~/.p4tickets 互相污染或被其过期记录阻塞）
+    static var isolatedTicketsPath: String {
+        AppPaths.supportDir.appendingPathComponent("p4tickets").path
+    }
+
+    static func globalArgs(port: String, client: String, user: String) -> [String] {
+        var args = ["-C", "utf8"]
+        if !port.isEmpty { args += ["-p", port] }
+        if !user.isEmpty { args += ["-u", user] }
+        if !client.isEmpty { args += ["-c", client] }
+        return args
+    }
+
+    static func isAuthError(_ text: String) -> Bool {
+        let low = text.lowercased()
+        return authErrorMarkers.contains { low.contains($0) }
+    }
+
+    static func userFromTickets(for p4Port: String, ticketsPath: String? = nil) -> String {
         guard !p4Port.isEmpty else { return "" }
-        let ticketsPath = NSHomeDirectory() + "/.p4tickets"
-        guard let content = try? String(contentsOfFile: ticketsPath, encoding: .utf8) else { return "" }
+        let path = ticketsPath ?? (NSHomeDirectory() + "/.p4tickets")
+        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return "" }
         let normalizedPort = p4Port.hasPrefix("ssl:") ? String(p4Port.dropFirst(4)) : p4Port
         for line in content.split(separator: "\n") {
             let parts = line.split(separator: "=", maxSplits: 1)
@@ -44,13 +103,134 @@ struct P4Manager {
         return ""
     }
 
+    /// 构造供 Swift `Shell` 与所有 Python 子进程共用的完整 P4 环境变量。
+    /// 线程安全：未显式传入的字段自动从 `UserDefaults.standard` 读取当前已保存的 Helper 配置。
+    static func processEnvironment(
+        binary: String? = nil,
+        port: String? = nil,
+        client: String? = nil,
+        user: String? = nil,
+        password: String? = nil
+    ) -> [String: String] {
+        let d = UserDefaults.standard
+        func pick(_ override: String?, key: String) -> String {
+            if let override, !override.isEmpty { return override }
+            return d.string(forKey: key) ?? ""
+        }
+        let cfgBinary = binary ?? (d.string(forKey: DefaultsKey.p4Binary) ?? "")
+        let cfgPort = pick(port, key: DefaultsKey.p4Port).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cfgClient = pick(client, key: DefaultsKey.p4Client).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawUser = pick(user, key: DefaultsKey.p4User).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cfgPassword = password ?? (d.string(forKey: DefaultsKey.p4Password) ?? "")
+
+        let resolvedBin = resolveBinary(configured: cfgBinary)
+        var e = ProcessInfo.processInfo.environment
+        if e["HOME"] == nil || e["HOME"]!.isEmpty { e["HOME"] = NSHomeDirectory() }
+        if e["USER"] == nil || e["USER"]!.isEmpty { e["USER"] = NSUserName() }
+        if e["LOGNAME"] == nil || e["LOGNAME"]!.isEmpty { e["LOGNAME"] = NSUserName() }
+        if e["LANG"] == nil || e["LANG"]!.isEmpty { e["LANG"] = "en_US.UTF-8" }
+        if e["LC_ALL"] == nil || e["LC_ALL"]!.isEmpty { e["LC_ALL"] = "en_US.UTF-8" }
+        if e["P4CHARSET"] == nil || e["P4CHARSET"]!.isEmpty { e["P4CHARSET"] = "utf8" }
+
+        var pathParts: [String] = []
+        let binDir = (resolvedBin as NSString).deletingLastPathComponent
+        if !binDir.isEmpty { pathParts.append(binDir) }
+        for extra in [NSHomeDirectory() + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            if !pathParts.contains(extra) { pathParts.append(extra) }
+        }
+        if let existing = e["PATH"], !existing.isEmpty {
+            for p in existing.split(separator: ":").map(String.init) where !p.isEmpty && !pathParts.contains(p) {
+                pathParts.append(p)
+            }
+        }
+        e["PATH"] = pathParts.joined(separator: ":")
+        e["XYY_P4_BINARY"] = resolvedBin
+
+        if !cfgPort.isEmpty { e["P4PORT"] = cfgPort }
+        if !cfgClient.isEmpty { e["P4CLIENT"] = cfgClient }
+        let resolvedUser = rawUser.isEmpty ? userFromTickets(for: cfgPort) : rawUser
+        if !resolvedUser.isEmpty { e["P4USER"] = resolvedUser }
+        if !cfgPassword.isEmpty {
+            e["P4PASSWD"] = cfgPassword
+            e["P4TICKETS"] = isolatedTicketsPath
+        }
+        return e
+    }
+
+    /// 当服务端要求 ticket（如 security>=3）时，使用已配置密码写入 Helper 私有 P4TICKETS 并重试。
+    static func tryAutoLogin(
+        binary: String,
+        port: String,
+        user: String,
+        password: String,
+        cwd: String?,
+        env: [String: String]
+    ) -> Bool {
+        guard !password.isEmpty else { return false }
+        var loginEnv = env
+        loginEnv.removeValue(forKey: "P4PASSWD")
+        loginEnv["P4TICKETS"] = isolatedTicketsPath
+        var args = ["-C", "utf8"]
+        if !port.isEmpty { args += ["-p", port] }
+        if !user.isEmpty { args += ["-u", user] }
+        args.append("login")
+        let r = Shell.run(binary, args: args, cwd: cwd, env: loginEnv, stdin: password + "\n")
+        if FileManager.default.fileExists(atPath: isolatedTicketsPath) {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: isolatedTicketsPath)
+        }
+        return r.ok
+    }
+}
+
+struct P4Manager {
+    let p4Binary: String
+    let p4Port: String
+    let p4Client: String
+    let p4User: String
+    let p4Password: String
+    let cwd: String?
+
+    private var resolvedBinary: String {
+        P4Runtime.resolveBinary(configured: p4Binary)
+    }
+
+    private var effectiveUser: String {
+        let u = p4User.trimmingCharacters(in: .whitespacesAndNewlines)
+        return u.isEmpty ? P4Runtime.userFromTickets(for: p4Port) : u
+    }
+
+    private var p4Env: [String: String] {
+        P4Runtime.processEnvironment(
+            binary: p4Binary,
+            port: p4Port,
+            client: p4Client,
+            user: p4User,
+            password: p4Password
+        )
+    }
+
+    private func runP4(_ args: [String], stdin: String? = nil) -> ShellResult {
+        let bin = resolvedBinary
+        let env = p4Env
+        let fullArgs = P4Runtime.globalArgs(port: p4Port, client: p4Client, user: effectiveUser) + args
+        let first = Shell.run(bin, args: fullArgs, cwd: cwd, env: env, stdin: stdin)
+        if (!first.ok || first.stdout.isEmpty),
+           !p4Password.isEmpty,
+           P4Runtime.isAuthError(first.stderr + "\n" + first.stdout) {
+            if P4Runtime.tryAutoLogin(binary: bin, port: p4Port, user: effectiveUser, password: p4Password, cwd: cwd, env: env) {
+                return Shell.run(bin, args: fullArgs, cwd: cwd, env: env, stdin: stdin)
+            }
+        }
+        return first
+    }
+
     func readEnv() -> (P4Env, String?) {
         var env = P4Env()
-        let infoR = Shell.run(p4Binary, args: ["info"], cwd: cwd, env: p4Env)
+        let infoR = runP4(["info"])
         guard infoR.ok else {
             return (env, "p4 info: \(infoR.stderr.isEmpty ? infoR.stdout : infoR.stderr)")
         }
-        let setR = Shell.run(p4Binary, args: ["set"], cwd: cwd, env: p4Env)
+        let setR = runP4(["set"])
         for raw in setR.stdout.split(separator: "\n") {
             let s = String(raw)
             if s.hasPrefix("P4USER=") { env.user = parseSetValue(s) }
@@ -72,7 +252,7 @@ struct P4Manager {
         var args = ["changes", "-s", "pending", "-l"]
         if !env.user.isEmpty { args += ["-u", env.user] }
         if !env.client.isEmpty { args += ["-c", env.client] }
-        let r = Shell.run(p4Binary, args: args, cwd: cwd, env: p4Env)
+        let r = runP4(args)
         if !r.ok {
             return ([], r.stderr.isEmpty ? r.stdout : r.stderr)
         }
@@ -119,7 +299,7 @@ struct P4Manager {
             .map { "\t\($0)" }
             .joined(separator: "\n")
         let spec = "Change:\tnew\nDescription:\n\(descBody)\n\n"
-        let r = Shell.run(p4Binary, args: ["change", "-i"], cwd: cwd, env: p4Env, stdin: spec)
+        let r = runP4(["change", "-i"], stdin: spec)
         guard r.ok else {
             let msg = r.stderr.isEmpty ? r.stdout : r.stderr
             return (nil, msg.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -145,7 +325,7 @@ struct P4Manager {
         var args = ["edit"]
         if !changelist.isEmpty { args += ["-c", changelist] }
         args.append(Self.escapeP4Path(file))
-        return Shell.run(p4Binary, args: args, cwd: cwd, env: p4Env)
+        return runP4(args)
     }
 
     /// 只做 checkout 语义的封装：`p4 edit` 成功即已 checkout。
@@ -159,7 +339,7 @@ struct P4Manager {
     func fileStates(_ paths: [String]) -> ([String: P4FileState]?, String?) {
         guard !paths.isEmpty else { return ([:], nil) }
         let escapedPaths = paths.map(Self.escapeP4Path)
-        let r = Shell.run(p4Binary, args: ["-vnet.maxwait=8", "-ztag", "fstat"] + escapedPaths, cwd: cwd, env: p4Env)
+        let r = runP4(["-vnet.maxwait=8", "-ztag", "fstat"] + escapedPaths)
         var result: [String: P4FileState] = [:]
         for p in paths { result[p] = .untracked }
 
@@ -199,7 +379,7 @@ struct P4Manager {
     /// 某个 CL 是否还是本 client 的 pending CL（被删/被提交都会返回 false）
     func isPendingChangelist(_ id: String) -> Bool? {
         guard !id.isEmpty, id != "default" else { return true }
-        let r = Shell.run(p4Binary, args: ["-vnet.maxwait=8", "-ztag", "describe", "-s", id], cwd: cwd, env: p4Env)
+        let r = runP4(["-vnet.maxwait=8", "-ztag", "describe", "-s", id])
         if r.stdout.contains("... status pending") { return true }
         if r.stdout.contains("... status submitted") || r.stderr.contains("no such changelist") { return false }
         return nil
@@ -207,7 +387,7 @@ struct P4Manager {
 
     /// 该文件是否已在 P4 版本库里被跟踪（决定能不能 `p4 edit`）。
     func isTracked(file: String) -> Bool {
-        let r = Shell.run(p4Binary, args: ["files", "-e", Self.escapeP4Path(file)], cwd: cwd, env: p4Env)
+        let r = runP4(["files", "-e", Self.escapeP4Path(file)])
         return r.ok && !r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -215,7 +395,7 @@ struct P4Manager {
         var args = ["add"]
         if !changelist.isEmpty { args += ["-c", changelist] }
         args.append(file)
-        return Shell.run(p4Binary, args: args, cwd: cwd, env: p4Env)
+        return runP4(args)
     }
 
     private func parseSetValue(_ line: String) -> String {

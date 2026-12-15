@@ -36,8 +36,12 @@ from typing import Any, Optional
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+_RESOURCES_DIR = os.path.dirname(_SCRIPT_DIR)
+if _RESOURCES_DIR not in sys.path:
+    sys.path.insert(0, _RESOURCES_DIR)
 
 import mac_lan_dist
+import p4_helper
 
 
 APP_SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/XYY_Mac_Helper")
@@ -102,15 +106,8 @@ def normalize_thermal_profile(raw: str) -> str:
 
 
 def _find_p4_binary() -> Optional[str]:
-    for cand in (
-        shutil.which("p4"),
-        "/opt/homebrew/bin/p4",
-        "/usr/local/bin/p4",
-        "/usr/bin/p4",
-    ):
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    return None
+    cand = p4_helper.find_p4_binary()
+    return cand if (cand and os.path.isfile(cand) and os.access(cand, os.X_OK)) else None
 
 
 def _load_state() -> dict[str, Any]:
@@ -193,17 +190,45 @@ def resolve_p4_cl(source_workspace: str) -> Optional[str]:
     abs_src = os.path.abspath(os.path.expanduser(src))
     if not os.path.isdir(abs_src):
         return None
-    p4_bin = _find_p4_binary()
-    if not p4_bin:
+    cfg = p4_helper.resolve_p4_config()
+    p4_bin = cfg["binary"]
+    if not p4_bin or not (os.path.isfile(p4_bin) and os.access(p4_bin, os.X_OK)):
         return None
+    p4_env = p4_helper.build_p4_env(
+        port=cfg["port"],
+        user=cfg["user"],
+        client=cfg["client"],
+        password=cfg["password"],
+        binary=p4_bin,
+    )
+    cmd = [p4_bin, "-d", abs_src] + p4_helper.global_p4_flags(cfg["port"], cfg["user"], cfg["client"]) + ["changes", "-m", "1", "...#have"]
     try:
         proc = subprocess.run(
-            [p4_bin, "-d", abs_src, "-C", "utf8", "changes", "-m", "1", "...#have"],
+            cmd,
+            env=p4_env,
             capture_output=True,
             text=True,
             timeout=8,
             check=False,
         )
+        if proc.returncode != 0 and cfg["password"] and p4_helper.is_p4_auth_error(proc.stderr + "\n" + proc.stdout):
+            ok, _ = p4_helper.try_auto_login(
+                binary=p4_bin,
+                env=p4_env,
+                port=cfg["port"],
+                user=cfg["user"],
+                password=cfg["password"],
+                workspace=abs_src,
+            )
+            if ok:
+                proc = subprocess.run(
+                    cmd,
+                    env=p4_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    check=False,
+                )
         if proc.returncode != 0:
             return None
         m = re.search(r"\bChange\s+(\d+)\s+on\b", proc.stdout)
