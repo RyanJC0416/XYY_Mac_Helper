@@ -86,6 +86,11 @@ if [ -d "Resources/launcher" ]; then
   cp -R Resources/launcher/* "$APP/Contents/Resources/launcher/"
 fi
 
+if [ -d "Resources/unity_mcp" ]; then
+  mkdir -p "$APP/Contents/Resources/unity_mcp"
+  cp -R Resources/unity_mcp/* "$APP/Contents/Resources/unity_mcp/"
+fi
+
 if [ -d "Resources/bincmd" ]; then
   mkdir -p "$APP/Contents/Resources/bincmd"
   cp -R Resources/bincmd/* "$APP/Contents/Resources/bincmd/"
@@ -103,7 +108,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key><string>XYY_Mac_Helper</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleShortVersionString</key><string>2.18.7</string>
+    <key>CFBundleShortVersionString</key><string>2.18.8</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>

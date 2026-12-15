@@ -82,6 +82,7 @@ struct WorkbenchWindow: View {
             state.refreshWatchdog()
             state.refreshProcessList()
             state.refreshInjector()
+            state.refreshUnityMcp(silent: true)
         }
     }
 
@@ -297,6 +298,7 @@ struct OverviewView: View {
                         state.refreshProcessList()
                         state.refreshInjector()
                         state.refreshLingshuTools()
+                        state.refreshUnityMcp()
                     } label: {
                         Label("刷新", systemImage: "arrow.clockwise")
                             .font(.system(size: 11))
@@ -423,6 +425,7 @@ struct ServicesCard: View {
                 MiniButton(icon: "arrow.clockwise", help: "刷新服务状态") {
                     state.refreshLingshuTools()
                     state.refreshInjector()
+                    state.refreshUnityMcp()
                 }
             }
         } content: {
@@ -467,6 +470,10 @@ struct ServicesCard: View {
                     .tint(.green)
                 }
             }
+
+            Divider()
+
+            unityMcpRow
 
             Divider()
 
@@ -584,6 +591,80 @@ struct ServicesCard: View {
                 Text(state.lingshuMessage)
                     .font(Theme.TypeStyle.caption)
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var unityMcpRow: some View {
+        let st = state.unityMcpStatus
+        let connected = st?.editor_connected == true
+        let serverUp = st?.server_running == true
+        let autoEnabled = (st?.local_settings.autoStartServer == true) && (st?.local_settings.autoConnectExternalServer == true)
+        let registeredLabels = (st?.deployments ?? []).filter(\.registered).map(\.label)
+
+        let titleState: String = {
+            if state.unityMcpBusy { return "处理中…" }
+            if connected { return st?.is_compiling == true ? "Unity 已连接 · 编译中" : "Unity 已连接" }
+            if serverUp { return "服务在线 · 待 Unity 连接" }
+            return "未启动"
+        }()
+
+        let subtitleText: String = {
+            if !state.unityMcpMessage.isEmpty { return state.unityMcpMessage }
+            var parts: [String] = []
+            parts.append(autoEnabled ? "重开自启自连已开启" : "重开自启未开启（点右侧一键开启）")
+            if !registeredLabels.isEmpty {
+                parts.append("已部署：\(registeredLabels.joined(separator: " / "))")
+            }
+            return parts.joined(separator: " · ")
+        }()
+
+        return HIGSettingRow(
+            icon: "cable.connector.horizontal",
+            iconColor: connected ? .green : (serverUp ? .orange : .secondary),
+            title: "Unity MCP 桥接（\(titleState)）",
+            subtitle: subtitleText
+        ) {
+            HStack(spacing: 6) {
+                Button {
+                    state.ensureUnityMcp()
+                } label: {
+                    if state.unityMcpBusy {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Text(connected && autoEnabled ? "复检" : "拉起自连")
+                    }
+                }
+                .controlSize(.small)
+                .disabled(state.unityMcpBusy)
+                .fixedSize()
+                .help("开启工程 UserSettings/tz-unity-mcp.json 自动连接并确保 McpServer.dll 在线")
+
+                Menu("部署") {
+                    ForEach(st?.deployments ?? []) { item in
+                        Button {
+                            state.deployUnityMcp(targets: [item.id])
+                        } label: {
+                            Label(
+                                item.registered ? "\(item.label)（已部署）" : "部署到 \(item.label)",
+                                systemImage: item.registered ? "checkmark.circle.fill" : "plus.circle"
+                            )
+                        }
+                    }
+                    Divider()
+                    Button("全部目标一键部署") {
+                        state.deployUnityMcp(targets: ["all"])
+                    }
+                    if serverUp {
+                        Divider()
+                        Button("停止 MCP 服务", role: .destructive) {
+                            state.stopUnityMcp()
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(state.unityMcpBusy)
             }
         }
     }

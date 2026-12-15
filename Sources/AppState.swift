@@ -137,6 +137,10 @@ final class AppState: ObservableObject {
     @Published var binToolsServiceState: BinToolsServiceState = .stopped
     private let binToolsService = BinToolsWatchService()
 
+    @Published var unityMcpStatus: UnityMcpStatus? = nil
+    @Published var unityMcpBusy: Bool = false
+    @Published var unityMcpMessage: String = ""
+
     @Published private(set) var busy: Set<BusyKind> = []
 
     private var refreshTimer: Timer?
@@ -760,6 +764,7 @@ final class AppState: ObservableObject {
         refreshProcessList()
         refreshInjector(withP4: true, silent: true)
         refreshLingshuTools()
+        refreshUnityMcp(silent: true)
         checkForUpdatesIfStale(minInterval: Self.revealUpdateInterval)
     }
 
@@ -953,6 +958,83 @@ final class AppState: ObservableObject {
 
     func triggerBinToolsServiceRun() {
         binToolsService.triggerRun()
+    }
+
+    // MARK: - Unity MCP 桥接与多目标部署
+
+    private var isRefreshingUnityMcp = false
+
+    func refreshUnityMcp(silent: Bool = false) {
+        guard !isRefreshingUnityMcp else { return }
+        isRefreshingUnityMcp = true
+        let ws = resolvedWorkspaceRoot()
+        let project = unityProjectPath
+        Task {
+            defer { self.isRefreshingUnityMcp = false }
+            do {
+                let st = try await UnityMcpBridge.status(workspace: ws, unityProject: project)
+                if self.unityMcpStatus != st {
+                    self.unityMcpStatus = st
+                }
+            } catch {
+                if !silent {
+                    self.unityMcpMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func ensureUnityMcp(targets: [String] = []) {
+        guard !unityMcpBusy else { return }
+        unityMcpBusy = true
+        unityMcpMessage = "正在开启自连并拉起 Unity MCP…"
+        let ws = resolvedWorkspaceRoot()
+        let project = unityProjectPath
+        Task {
+            defer { self.unityMcpBusy = false }
+            do {
+                let st = try await UnityMcpBridge.ensure(workspace: ws, unityProject: project, targets: targets)
+                self.unityMcpStatus = st
+                self.unityMcpMessage = st.message ?? (st.editor_connected ? "Unity MCP 已就绪" : "McpServer 已启动")
+            } catch {
+                self.unityMcpMessage = error.localizedDescription
+                self.refreshUnityMcp(silent: true)
+            }
+        }
+    }
+
+    func deployUnityMcp(targets: [String]) {
+        guard !unityMcpBusy, !targets.isEmpty else { return }
+        unityMcpBusy = true
+        let ws = resolvedWorkspaceRoot()
+        let project = unityProjectPath
+        Task {
+            defer { self.unityMcpBusy = false }
+            do {
+                let res = try await UnityMcpBridge.deploy(workspace: ws, unityProject: project, targets: targets)
+                self.unityMcpMessage = res.message ?? "部署完成"
+            } catch {
+                self.unityMcpMessage = error.localizedDescription
+            }
+            self.refreshUnityMcp(silent: true)
+        }
+    }
+
+    func stopUnityMcp() {
+        guard !unityMcpBusy else { return }
+        unityMcpBusy = true
+        let ws = resolvedWorkspaceRoot()
+        let project = unityProjectPath
+        Task {
+            defer { self.unityMcpBusy = false }
+            do {
+                let res = try await UnityMcpBridge.stop(workspace: ws, unityProject: project)
+                self.unityMcpMessage = res.message ?? "已停止"
+            } catch {
+                self.unityMcpMessage = error.localizedDescription
+            }
+            self.refreshUnityMcp(silent: true)
+        }
     }
 
 }
