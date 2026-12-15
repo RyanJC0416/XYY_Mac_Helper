@@ -89,8 +89,14 @@ final class AppState: ObservableObject {
     @Published var filePatchRows: [FilePatchRow] = []
     private var allPatches: [FilePatch]? = nil
     @Published var updateStatus: UpdateStatus = .idle
+    /// 用户点「稍后」收起过的新版本横幅版本号（仅本次运行有效）
+    @Published var dismissedUpdateBannerVersion: String = ""
     /// 启动时静默检查失败的原因（不弹红字，仅用于排查/日志）
     @Published var lastSilentUpdateError: String = ""
+    private var lastUpdateCheckAt: Date? = nil
+    private var notifiedUpdateVersion: String = ""
+    private static let backgroundUpdateInterval: TimeInterval = 3600 * 2  // 后台常驻每 2 小时静默心跳复查
+    private static let revealUpdateInterval: TimeInterval = 1800          // 重新打开窗口距上次 ≥30 分钟静默复查
     @Published var snapshotSizes: SnapshotSizes = SnapshotSizes()
     @Published var lastSnapshotDeleteSummary: String = ""
     @Published var unityTmpSizes: UnityTmpSizes = UnityTmpSizes()
@@ -578,19 +584,53 @@ final class AppState: ObservableObject {
         }
     }
 
+    private var isUpdateBusy: Bool {
+        switch updateStatus {
+        case .checking, .downloading, .installing: return true
+        default: return false
+        }
+    }
+
+    /// 后台定时心跳 / 窗口唤起时按最小间隔静默复查更新
+    func checkForUpdatesIfStale(minInterval: TimeInterval) {
+        guard !isUpdateBusy else { return }
+        if let last = lastUpdateCheckAt, Date().timeIntervalSince(last) < minInterval { return }
+        checkForUpdates(interactive: false)
+    }
+
     /// - Parameter interactive: 用户主动点的才把失败显示成错误；
-    ///   启动时的后台检查失败就安静地回到 idle，别让人以为 App 坏了。
+    ///   启动/后台心跳检查失败就安静地维持原状，别让人以为 App 坏了，也不闪烁已显示的横幅。
     func checkForUpdates(interactive: Bool = true) {
-        guard updateStatus != .checking && updateStatus != .downloading(progress: "") && updateStatus != .installing else { return }
-        updateStatus = .checking
+        guard !isUpdateBusy else { return }
+        let prevStatus = updateStatus
+        lastUpdateCheckAt = Date()
+        if interactive {
+            updateStatus = .checking
+        } else if case .available = prevStatus {
+            // 已经提示有更新时静默复查不切回 .checking，避免顶部横幅闪烁
+        } else {
+            updateStatus = .checking
+        }
         Task.detached(priority: .background) {
             let result = await Updater.check()
             await MainActor.run {
                 if let err = result.error {
-                    self.updateStatus = interactive ? .error(err) : .idle
-                    if !interactive { self.lastSilentUpdateError = err }
+                    if interactive {
+                        self.updateStatus = .error(err)
+                    } else {
+                        self.lastSilentUpdateError = err
+                        if case .available = prevStatus {
+                            self.updateStatus = prevStatus
+                        } else {
+                            self.updateStatus = .idle
+                        }
+                    }
                 } else if result.hasUpdate, let url = result.downloadURL, !url.isEmpty {
                     self.updateStatus = .available(version: result.latestVersion, url: url)
+                    if self.notifiedUpdateVersion != result.latestVersion {
+                        self.notifiedUpdateVersion = result.latestVersion
+                        Updater.notifyUpdateAvailable(version: result.latestVersion)
+                    }
                 } else if result.hasUpdate {
                     self.updateStatus = .error("Update \(result.latestVersion) found but download URL is missing")
                 } else {
@@ -601,7 +641,8 @@ final class AppState: ObservableObject {
     }
 
     func downloadAndInstallUpdate(version: String, url: String) {
-        guard updateStatus != .downloading(progress: "") && updateStatus != .installing else { return }
+        if case .downloading = updateStatus { return }
+        if case .installing = updateStatus { return }
         updateStatus = .downloading(progress: "0%")
         Task.detached(priority: .userInitiated) {
             let err = await Updater.download(version: version, url: url)
@@ -706,6 +747,10 @@ final class AppState: ObservableObject {
                         self.refreshProcessList()
                     }
                 }
+                // 更新心跳：无论窗口是否展开，定期（每 2 小时）静默检查 GitHub 新版本并推通知/横幅
+                if self.injectorTick % 60 == 0 {
+                    self.checkForUpdatesIfStale(minInterval: Self.backgroundUpdateInterval)
+                }
             }
         }
     }
@@ -715,6 +760,7 @@ final class AppState: ObservableObject {
         refreshProcessList()
         refreshInjector(withP4: true, silent: true)
         refreshLingshuTools()
+        checkForUpdatesIfStale(minInterval: Self.revealUpdateInterval)
     }
 
     func stopBackgroundRefresh() {

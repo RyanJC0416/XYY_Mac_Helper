@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 
 enum UpdateStatus: Equatable {
     case idle
@@ -25,6 +26,22 @@ enum Updater {
 
     static func currentVersion() -> String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+    }
+
+    /// 首次发现某个新版本时投递一条 macOS 系统通知（仅在 .app 包内生效，拒绝授权时静默跳过）
+    static func notifyUpdateAvailable(version: String) {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let center = UNUserNotificationCenter.current()
+        let cur = currentVersion()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "XYY_Mac_Helper 有新版本 v\(version)"
+            content.body = "当前 v\(cur)，点击通知或打开工作台顶部横幅即可一键更新。"
+            content.sound = .default
+            let req = UNNotificationRequest(identifier: "xyy.update.\(version)", content: content, trigger: nil)
+            center.add(req, withCompletionHandler: nil)
+        }
     }
     
     static func isAppTranslocated() -> Bool {

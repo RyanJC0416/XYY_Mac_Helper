@@ -53,10 +53,14 @@ struct WorkbenchWindow: View {
                 .buttonStyle(HIGPushButtonStyle())
                 .navigationSplitViewColumnWidth(min: 192, ideal: 208, max: 232)
         } detail: {
-            detailContent
-                .buttonStyle(HIGPushButtonStyle())
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Theme.canvasBackground)
+            VStack(spacing: 0) {
+                GlobalUpdateBanner()
+                detailContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .buttonStyle(HIGPushButtonStyle())
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Theme.canvasBackground)
         }
         .navigationSplitViewStyle(.balanced)
         .onAppear {
@@ -90,9 +94,25 @@ struct WorkbenchWindow: View {
                     Text("XYY_Mac_Helper")
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
-                    Text("v\(Updater.currentVersion())")
-                        .font(Theme.monoSmall)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 5) {
+                        Text("v\(Updater.currentVersion())")
+                            .font(Theme.monoSmall)
+                            .foregroundStyle(.secondary)
+                        if case .available(let ver, _) = state.updateStatus {
+                            Button {
+                                state.dismissedUpdateBannerVersion = ""
+                            } label: {
+                                Text("新 v\(ver)")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(Color.accentColor))
+                            }
+                            .buttonStyle(.plain)
+                            .help("点击展开顶部更新横幅")
+                        }
+                    }
                 }
                 Spacer(minLength: 4)
             }
@@ -192,7 +212,9 @@ struct WorkbenchWindow: View {
                     .frame(width: 6, height: 6)
             }
         case .settings:
-            if state.unityProjectPath.isEmpty || state.unityEditorBinary.isEmpty || state.p4Error != nil {
+            if case .available = state.updateStatus {
+                Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+            } else if state.unityProjectPath.isEmpty || state.unityEditorBinary.isEmpty || state.p4Error != nil {
                 Circle().fill(Color.orange).frame(width: 6, height: 6)
             }
         case .overview, .submit:
@@ -892,6 +914,61 @@ struct Notice: View {
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(color.opacity(0.10)))
+    }
+}
+
+// MARK: - 跨页顶部更新横幅
+
+private struct GlobalUpdateBanner: View {
+    @EnvironmentObject var state: AppState
+
+    var body: some View {
+        switch state.updateStatus {
+        case .available(let version, let url) where state.dismissedUpdateBannerVersion != version:
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("发现新版本 v\(version)（当前 v\(Updater.currentVersion())）")
+                    .font(.system(size: 12, weight: .medium))
+                if Updater.isAppTranslocated() {
+                    Text("请先将 App 拖入 /Applications/ 后再应用内更新")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                }
+                Spacer(minLength: 8)
+                Button("立即更新") {
+                    state.downloadAndInstallUpdate(version: version, url: url)
+                }
+                .buttonStyle(HIGProminentButtonStyle())
+                .controlSize(.small)
+                .disabled(Updater.isAppTranslocated())
+
+                Button("稍后") {
+                    state.dismissedUpdateBannerVersion = version
+                }
+                .controlSize(.small)
+            }
+            .padding(.horizontal, Theme.Metric.windowPad)
+            .padding(.vertical, 7)
+            .background(Color.accentColor.opacity(0.10))
+            .overlay(alignment: .bottom) { Divider() }
+
+        case .downloading, .installing:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(state.updateStatus == .installing ? "正在安装更新并重启 Helper…" : "正在下载新版本安装包…")
+                    .font(.system(size: 12, weight: .medium))
+                Spacer()
+            }
+            .padding(.horizontal, Theme.Metric.windowPad)
+            .padding(.vertical, 7)
+            .background(Color.accentColor.opacity(0.08))
+            .overlay(alignment: .bottom) { Divider() }
+
+        default:
+            EmptyView()
+        }
     }
 }
 

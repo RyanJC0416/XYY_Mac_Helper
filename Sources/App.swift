@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Combine
+import UserNotifications
 
 @main
 @MainActor
@@ -81,7 +82,7 @@ struct XYYMacHelperApp: App {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     var state: AppState?
     private var statusItem: NSStatusItem?
     private var cancellables = Set<AnyCancellable>()
@@ -91,12 +92,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastToggleRunning: Bool?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            UNUserNotificationCenter.current().delegate = self
+        }
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             for win in NSApp.windows where win.canBecomeKey {
                 Self.recoverIfOffscreen(win)
             }
         }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor [weak self] in
+            self?.state?.dismissedUpdateBannerVersion = ""
+            self?.showWindow()
+        }
+        completionHandler()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -200,12 +224,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch state.updateStatus {
             case .checking:
                 updateItem.title = "正在检查更新…"; updateItem.isEnabled = false
+                statusItem?.button?.toolTip = "XYY_Mac_Helper"
             case .available(let version, _):
-                updateItem.title = "更新到 v\(version)"; updateItem.isEnabled = true
+                updateItem.title = "立即更新到 v\(version)"; updateItem.isEnabled = true
+                statusItem?.button?.toolTip = "XYY_Mac_Helper · 有新版本 v\(version) 可用"
             case .downloading, .installing:
                 updateItem.title = "正在更新…"; updateItem.isEnabled = false
+                statusItem?.button?.toolTip = "XYY_Mac_Helper · 正在更新…"
             default:
                 updateItem.title = "检查更新…"; updateItem.isEnabled = true
+                statusItem?.button?.toolTip = "XYY_Mac_Helper"
             }
         }
     }
@@ -313,7 +341,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func checkForUpdatesMenu() {
-        state?.checkForUpdates()
+        guard let state else { return }
+        if case .available(let version, let url) = state.updateStatus {
+            if Updater.isAppTranslocated() {
+                state.activeSection = .settings
+                state.activeSettingsTab = .about
+                showWindow()
+            } else {
+                state.downloadAndInstallUpdate(version: version, url: url)
+            }
+            return
+        }
+        state.checkForUpdates()
     }
 
     @objc private func quitApp() {

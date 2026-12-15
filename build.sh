@@ -24,7 +24,7 @@ done < <(find Sources -name '*.swift' -print0)
 
 swiftc -O -target arm64-apple-macos15 -parse-as-library \
   -Xfrontend -disable-sandbox \
-  -framework SwiftUI -framework AppKit -framework Foundation \
+  -framework SwiftUI -framework AppKit -framework Foundation -framework UserNotifications \
   -o "$APP/Contents/MacOS/$NAME" "${SWIFT_SOURCES[@]}"
 
 echo "Building xyy-pinfo…"
