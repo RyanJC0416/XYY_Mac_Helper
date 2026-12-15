@@ -62,8 +62,8 @@
   "relativePath": "UserPackages/com.unity.render-pipelines.universal@14.0.12/Shaders/RendererFeatures/VolumetricCloudsSystem/Common/VolumetricCloudsReprojection.hlsl",
   "rules": [
    {
-    "find": "    // 光照值通过裁剪方式限制在邻域包围盒内\n    float3 center = 0.5 * (maximum.xyz + minimum.xyz);\n    float3 extents = 0.5 * (maximum.xyz - minimum.xyz);\n\n    // 这里实际是 distance 语义，但 distance 是保留关键字\n    float3 offset = history.xyz - center;\n    float3 v_unit = offset.xyz / extents.xyz;\n    float3 absUnit = abs(v_unit);\n    float maxUnit = Max3(absUnit.x, absUnit.y, absUnit.z);",
-    "replace": "    // 光照值通过裁剪方式限制在邻域包围盒内\n    float3 center = 0.5 * (maximum.xyz + minimum.xyz);\n    // [XYY_Mac_Helper] Metal 下平坦邻域 extents==0 时 offset/extents 产生 0/0=NaN 或 Inf，\n    // 会跳过裁剪或污染时域历史缓存引发块状闪烁；与 debug 分支一致给 extents 加 1e-6 下限并清洗非有限历史值。\n    if (any(isnan(history)) || any(isinf(history)))\n        return float4(center, clampedTransmittance);\n    float3 extents = max(0.5 * (maximum.xyz - minimum.xyz), 1e-6);\n\n    // 这里实际是 distance 语义，但 distance 是保留关键字\n    float3 offset = history.xyz - center;\n    float3 v_unit = offset.xyz / extents.xyz;\n    float3 absUnit = abs(v_unit);\n    float maxUnit = Max3(absUnit.x, absUnit.y, absUnit.z);"
+    "find": "    // 光照值通过裁剪方式限制在邻域包围盒内\n    float3 center = 0.5 * (maximum.xyz + minimum.xyz);\n    float3 extents = 0.5 * (maximum.xyz - minimum.xyz);\n\n    // 零半径通道同色时不限制裁剪；异色时从中心出发即越界，交点就是中心。\n    float3 offset = history.xyz - center;\n    float3 flatAxis = (extents == 0.0);",
+    "replace": "    // 光照值通过裁剪方式限制在邻域包围盒内\n    float3 center = 0.5 * (maximum.xyz + minimum.xyz);\n    // [XYY_Mac_Helper] Metal 下防止非有限历史值 (NaN/Inf) 绕过 maxUnit > 1.0 裁剪并持续污染时域历史缓存。\n    if (any(isnan(history)) || any(isinf(history)))\n    {\n        maxUnit = FLT_MAX;\n        validityFactor *= 0.5;\n        return float4(center, 0.5 * (minimum.w + maximum.w));\n    }\n    float3 extents = 0.5 * (maximum.xyz - minimum.xyz);\n\n    // 零半径通道同色时不限制裁剪；异色时从中心出发即越界，交点就是中心。\n    float3 offset = history.xyz - center;\n    float3 flatAxis = (extents == 0.0);"
    }
   ]
  },

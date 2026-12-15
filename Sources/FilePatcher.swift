@@ -88,7 +88,7 @@ enum AdaptationCatalog {
             return PatchPackMeta(
                 packName: packName,
                 title: "编辑器与 P4 工具链",
-                subtitle: "macOS 命令执行、P4 CLI、集合与视频兼容",
+                subtitle: "macOS 命令执行、P4 CLI、Timeline/编辑器窗口与视频兼容",
                 icon: "terminal"
             )
         case "wwise_macos":
@@ -135,6 +135,8 @@ enum AdaptationCatalog {
         case "perforceutils": return "Perforce CLI 跨平台调用适配"
         case "dataunion-multivalue": return "Summer.Collections 跨平台兼容"
         case "cutscene-video-macos": return "Cutscene 视频对比 macOS 兼容"
+        case "timeline-addtrack-menu-macos": return "Timeline 加号建轨菜单 macOS 屏幕边界兼容（防 Not implemented on OSX）"
+        case "ainpc-debugger-window-macos": return "AINpc 调试浮窗 macOS 屏幕边界兼容（防 Not implemented on OSX）"
         case "unity-mcp-lifecycle-macos": return "macOS 原生拉起 McpServer.dll（自动查 dotnet + RollForward）"
         case "osx-conn-login-type": return "补齐 OSXPlayer 登录握手平台映射（防服务端踢断）"
         case "osx-svo-pathfinder-skip": return "macOS 跳过 Windows 独占 EcoSVO 寻路插件加载"
