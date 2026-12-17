@@ -15,6 +15,7 @@ enum HelperNavSection: String, CaseIterable, Identifiable, Hashable {
     case qagm
     case psp
     case launcher
+    case skillDamage
     case renderAdapt
     case settings
 
@@ -29,6 +30,7 @@ enum HelperNavSection: String, CaseIterable, Identifiable, Hashable {
         case .qagm: return "QA 御令台"
         case .psp: return "PSP 版本"
         case .launcher: return "打包版"
+        case .skillDamage: return "技能数值"
         case .renderAdapt: return "Mac 适配"
         case .settings: return "设置"
         }
@@ -43,13 +45,14 @@ enum HelperNavSection: String, CaseIterable, Identifiable, Hashable {
         case .qagm: return "wand.and.stars"
         case .psp: return "shippingbox.fill"
         case .launcher: return "play.desktopcomputer"
+        case .skillDamage: return "slider.horizontal.3"
         case .renderAdapt: return "cpu"
         case .settings: return "gearshape"
         }
     }
 
     static var workspaceItems: [HelperNavSection] {
-        [.overview, .exporter, .submit, .tapd, .qagm, .psp, .launcher]
+        [.overview, .exporter, .submit, .tapd, .qagm, .psp, .launcher, .skillDamage]
     }
 
     static var systemItems: [HelperNavSection] {
@@ -121,6 +124,7 @@ final class AppState: ObservableObject {
     let qagmStore = QagmStore()
     let pspStore = PspStore()
     let launcherStore = LauncherStore()
+    let skillDamageStore = SkillDamageStore()
     @Published var exporterScan: ExporterScanResult? = nil
     @Published var exporterScanning: Bool = false
     @Published var exporterRunning: Bool = false

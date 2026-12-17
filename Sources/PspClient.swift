@@ -52,6 +52,7 @@ struct PspStatusSnapshot: Codable, Equatable, Sendable {
     let lock_owner: String
     let lock_message: String
     let service_state: String
+    let stopped_services: [String]?
     let status_raw: String
     let version_summary: String
     let version_raw: String
@@ -123,6 +124,7 @@ private struct PspStreamEnvelope: Decodable {
     let lock_owner: String?
     let lock_message: String?
     let service_state: String?
+    let stopped_services: [String]?
     let status_raw: String?
     let version_summary: String?
     let version_raw: String?
@@ -273,6 +275,7 @@ final class PspStore: ObservableObject {
     @Published var lockOwner: String = ""
     @Published var lockMessage: String = ""
     @Published var serviceState: String = "unknown"
+    @Published var stoppedServices: [String] = []
 
     @Published var isRunning: Bool = false
     @Published var currentTaskTitle: String = ""
@@ -304,6 +307,35 @@ final class PspStore: ObservableObject {
 
     var selectedServer: PspServerInfo? {
         config?.servers.first(where: { $0.name == selectedServerName })
+    }
+
+    var isServicePartial: Bool { serviceState == "partial" }
+
+    var stoppedServicesSummary: String {
+        guard !stoppedServices.isEmpty else { return "" }
+        if stoppedServices.count <= 3 {
+            return stoppedServices.joined(separator: ", ")
+        }
+        return "\(stoppedServices.prefix(3).joined(separator: ", ")) 等 \(stoppedServices.count) 个"
+    }
+
+    var serviceStateLabel: String {
+        switch serviceState {
+        case "running": return "运行中"
+        case "partial":
+            return stoppedServices.isEmpty ? "部分进程未运行" : "部分异常（\(stoppedServicesSummary) 已停止）"
+        case "stopped": return "已停止"
+        default: return isConnected ? "状态未知" : "未连接"
+        }
+    }
+
+    var serviceStateColor: Color {
+        switch serviceState {
+        case "running": return .green
+        case "partial": return .red
+        case "stopped": return .orange
+        default: return isConnected ? .blue : .secondary
+        }
     }
 
     var buttonsByRow: [(row: Int, items: [PspButtonSpec])] {
@@ -379,6 +411,7 @@ final class PspStore: ObservableObject {
         lockOwner = ""
         lockMessage = ""
         serviceState = "unknown"
+        stoppedServices = []
         versions = []
         versionsFetchedAt = nil
         versionsServer = ""
@@ -405,6 +438,7 @@ final class PspStore: ObservableObject {
             isConnected = false
             isLocked = false
             serviceState = "unknown"
+            stoppedServices = []
         }
     }
 
@@ -418,6 +452,7 @@ final class PspStore: ObservableObject {
         lockOwner = ""
         lockMessage = ""
         serviceState = "unknown"
+        stoppedServices = []
         status = nil
         showNotice("已断开 \(srv) 并释放锁", isError: false)
     }
@@ -682,6 +717,7 @@ final class PspStore: ObservableObject {
                 lock_owner: env.lock_owner ?? lockOwner,
                 lock_message: env.lock_message ?? lockMessage,
                 service_state: env.service_state ?? "unknown",
+                stopped_services: env.stopped_services ?? [],
                 status_raw: env.status_raw ?? "",
                 version_summary: env.version_summary ?? "",
                 version_raw: env.version_raw ?? "",
@@ -695,6 +731,7 @@ final class PspStore: ObservableObject {
             self.lockOwner = snap.lock_owner
             self.lockMessage = snap.lock_message
             self.serviceState = snap.service_state
+            self.stoppedServices = snap.stopped_services ?? []
             if snap.locked {
                 startLockHeartbeat(workspace: activeWorkspace, server: snap.server)
             } else {
@@ -709,10 +746,12 @@ final class PspStore: ObservableObject {
             lastMessage = msg
             if let st = env.service_state, !st.isEmpty {
                 serviceState = st
+                stoppedServices = env.stopped_services ?? (st == "partial" ? stoppedServices : [])
             }
             let lockFailed = lastAttemptedLock && (env.locked == false)
+            let partialStopped = (env.service_state ?? serviceState) == "partial"
             lastAttemptedLock = false
-            showNotice(msg, isError: !ok || lockFailed)
+            showNotice(msg, isError: !ok || lockFailed || partialStopped)
         default:
             break
         }

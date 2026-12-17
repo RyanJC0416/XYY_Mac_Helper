@@ -24,7 +24,7 @@ done < <(find Sources -name '*.swift' -print0)
 
 swiftc -O -target arm64-apple-macos15 -parse-as-library \
   -Xfrontend -disable-sandbox \
-  -framework SwiftUI -framework AppKit -framework Foundation -framework UserNotifications \
+  -framework SwiftUI -framework AppKit -framework Foundation -framework UserNotifications -framework WebKit \
   -o "$APP/Contents/MacOS/$NAME" "${SWIFT_SOURCES[@]}"
 
 echo "Building xyy-pinfo…"
@@ -96,6 +96,11 @@ if [ -d "Resources/bincmd" ]; then
   cp -R Resources/bincmd/* "$APP/Contents/Resources/bincmd/"
 fi
 
+if [ -d "Resources/skill_damage" ]; then
+  mkdir -p "$APP/Contents/Resources/skill_damage"
+  cp -R Resources/skill_damage/* "$APP/Contents/Resources/skill_damage/"
+fi
+
 echo "Writing Info.plist…"
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -108,7 +113,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key><string>XYY_Mac_Helper</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleShortVersionString</key><string>2.18.9</string>
+    <key>CFBundleShortVersionString</key><string>2.18.10</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>

@@ -201,11 +201,15 @@ struct WorkbenchWindow: View {
         case .psp:
             if state.pspStore.isConnected {
                 Circle()
-                    .fill(state.pspStore.serviceState == "running" ? Color.green : Color.orange)
+                    .fill(state.pspStore.serviceStateColor)
                     .frame(width: 6, height: 6)
             }
         case .launcher:
             LauncherSidebarBadge(store: state.launcherStore, localBuild: state.launcherStore.localBuild)
+        case .skillDamage:
+            if state.skillDamageStore.isRunning {
+                Circle().fill(Color.green).frame(width: 6, height: 6)
+            }
         case .renderAdapt:
             if !state.injectSummary.allOK {
                 Circle()
@@ -240,6 +244,8 @@ struct WorkbenchWindow: View {
             PspView(isFloatingWindow: false)
         case .launcher:
             LauncherView(store: state.launcherStore)
+        case .skillDamage:
+            SkillDamageView(store: state.skillDamageStore)
         case .renderAdapt:
             RenderAdaptPageView()
         case .settings:
@@ -527,10 +533,10 @@ struct ServicesCard: View {
 
             HIGSettingRow(
                 icon: "shippingbox.fill",
-                iconColor: state.pspStore.isConnected ? .green : .teal,
+                iconColor: state.pspStore.isConnected ? state.pspStore.serviceStateColor : .teal,
                 title: "PSP 服务器版本（Mac 原生）",
                 subtitle: state.pspStore.isConnected
-                    ? "已连接 \(state.pspStore.selectedServerName) · \(state.pspStore.serviceState == "running" ? "运行中" : "已停止")"
+                    ? "已连接 \(state.pspStore.selectedServerName) · \(state.pspStore.serviceStateLabel)"
                     : "SSH 复用锁服、MD5 差异上传热更、版本更新与角色存档"
             ) {
                 HStack(spacing: 6) {

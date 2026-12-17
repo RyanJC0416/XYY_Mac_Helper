@@ -114,12 +114,7 @@ private struct PspContentView: View {
                 ? "未在工作区找到 client/dev/design/tools/psp_cs"
                 : "选择服务器后可连接锁服、上传差异资源或更新版本"
         }
-        let stLabel: String
-        switch store.serviceState {
-        case "running": stLabel = "运行中"
-        case "stopped": stLabel = "已停止"
-        default: stLabel = store.isConnected ? "状态未知" : "未连接"
-        }
+        let stLabel = store.serviceStateLabel
         let lockLabel: String
         if store.isLocked {
             lockLabel = "已锁服"
@@ -236,6 +231,34 @@ private struct PspContentView: View {
 
             Divider()
 
+            // Partial-stopped critical warning banner (explicit red alert)
+            if store.isServicePartial {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.red)
+                    Text(
+                        store.stoppedServices.isEmpty
+                            ? "检测到部分服务进程未运行（stopped），客户端可能无法登录，请排查进程日志。"
+                            : "部分服务进程未运行（\(store.stoppedServices.count) 个）：\(store.stoppedServices.joined(separator: "、")) — 请排查日志或执行配表检查"
+                    )
+                    .font(Theme.TypeStyle.caption)
+                    .foregroundStyle(Color.red)
+                    .textSelection(.enabled)
+                    .lineLimit(2)
+                    Spacer()
+                    Button("刷新状态") {
+                        Task { await store.connectAndStatus(workspace: workspaceRoot, lock: false) }
+                    }
+                    .controlSize(.mini)
+                    .disabled(store.isRunning)
+                }
+                .padding(.horizontal, Theme.Metric.windowPad)
+                .padding(.vertical, 7)
+                .background(Color.red.opacity(0.12))
+                Divider()
+            }
+
             // Inline Notice Bar
             if let msg = store.noticeMessage, !msg.isEmpty {
                 HStack(spacing: 8) {
@@ -338,6 +361,16 @@ private struct PspContentView: View {
         HStack(spacing: 6) {
             if store.serviceState == "running" {
                 Pill(text: "服务运行中", color: .green)
+            } else if store.serviceState == "partial" {
+                Pill(
+                    text: store.stoppedServices.isEmpty ? "部分进程异常" : "进程异常：\(store.stoppedServicesSummary)",
+                    color: .red
+                )
+                .help(
+                    store.stoppedServices.isEmpty
+                        ? "存在未运行的服务器进程，请刷新或查看原始状态"
+                        : "未运行进程（\(store.stoppedServices.count) 个）：\n\(store.stoppedServices.joined(separator: "\n"))"
+                )
             } else if store.serviceState == "stopped" {
                 Pill(text: "服务已停止", color: .orange)
             } else if store.isConnected {

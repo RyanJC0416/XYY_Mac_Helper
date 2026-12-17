@@ -51,6 +51,8 @@ struct XYYMacHelperApp: App {
                         .keyboardShortcut("7", modifiers: .command)
                     Button("Mac 适配") { state.activeSection = .renderAdapt }
                         .keyboardShortcut("8", modifiers: .command)
+                    Button("技能数值") { state.activeSection = .skillDamage }
+                        .keyboardShortcut("9", modifiers: .command)
                 }
             }
         }
@@ -157,7 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             .store(in: &cancellables)
     }
 
-    private enum MenuTag: Int { case show = 1, openExporter, openSubmit, openTapd, openQagm, openPsp, openTapdFloat, toggleBinTools, killInfo, toggle, refresh, killEditor, killHub, update, quit }
+    private enum MenuTag: Int { case show = 1, openExporter, openSubmit, openTapd, openQagm, openPsp, openSkillDamage, openTapdFloat, toggleBinTools, killInfo, toggle, refresh, killEditor, killHub, update, quit }
 
     private func buildMenu() -> NSMenu {
         let menu = NSMenu()
@@ -174,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         add("TAPD 看板", #selector(openTapdMenu), .openTapd)
         add("QA 御令台", #selector(openQagmMenu), .openQagm)
         add("PSP 版本", #selector(openPspMenu), .openPsp)
+        add("技能数值", #selector(openSkillDamageMenu), .openSkillDamage)
         add("打开 TAPD 浮窗…", #selector(openTapdFloatMenu), .openTapdFloat)
         add("BinTools 自动服务", #selector(toggleBinToolsMenu), .toggleBinTools)
         add("上次拦截：—", nil, .killInfo)
@@ -283,6 +286,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         showWindow()
     }
 
+    @objc private func openSkillDamageMenu() {
+        state?.activeSection = .skillDamage
+        showWindow()
+    }
+
     @objc private func openTapdFloatMenu() {
         NSApp.activate(ignoringOtherApps: true)
         if let win = NSApp.windows.first(where: { $0.title == "TAPD 浮窗" && $0.canBecomeKey }) {
@@ -368,6 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         state?.launcherStore.stopLanHostServerSync()
         state?.launcherStore.localBuild.stopMonitorSync()
         state?.launcherStore.cancelActiveTask()
+        state?.skillDamageStore.terminateNow()
     }
 
     private static let shortFmt: DateFormatter = {

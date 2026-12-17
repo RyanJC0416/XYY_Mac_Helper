@@ -683,22 +683,70 @@ def render_command(
     return rendered
 
 
-def parse_service_status(raw_text: str) -> str:
-    """Classify `pj privsvr-option -o status` output into running | stopped | unknown."""
-    txt = (raw_text or "").strip()
+_PROC_STATUS_LINE_RE = re.compile(
+    r"^\s*([A-Za-z0-9_.:-]+)\s+(running|stopped|not\s+running|dead|exited|failed)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_service_status_detail(raw_text: str) -> tuple[str, list[str]]:
+    """
+    Parse `pj privsvr-option -o status` output into `(state, stopped_services)`.
+    States: running (all up), partial (mixed running + stopped), stopped (all down), unknown.
+    """
+    txt = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", (raw_text or "")).strip()
+    if not txt:
+        return "unknown", []
+
+    running_procs: list[str] = []
+    stopped_procs: list[str] = []
+    for raw_line in txt.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _PROC_STATUS_LINE_RE.match(line)
+        if not m:
+            continue
+        proc = m.group(1).rstrip(":")
+        if proc.lower() in ("status", "service", "server", "state"):
+            continue
+        tok = re.sub(r"\s+", " ", m.group(2).lower())
+        if tok == "running":
+            if proc not in running_procs:
+                running_procs.append(proc)
+        else:
+            if proc not in stopped_procs:
+                stopped_procs.append(proc)
+
+    if running_procs and stopped_procs:
+        return "partial", stopped_procs
+    if running_procs:
+        return "running", []
+    if stopped_procs:
+        return "stopped", []
+
     low = txt.lower()
-    if not low:
-        return "unknown"
-    # Typical outputs contain `status: running` / `is running` / `stopped` / `not running`
-    if re.search(r"\bnot\s+running\b", low) or re.search(r"status\s*[:=]\s*stopped\b", low) or "stopped" in low and "running" not in low:
-        return "stopped"
-    if re.search(r"status\s*[:=]\s*running\b", low) or re.search(r"\brunning\b", low):
-        return "running"
-    if "已停止" in txt or "未运行" in txt:
-        return "stopped"
-    if "运行中" in txt:
-        return "running"
-    return "unknown"
+    has_stopped = bool(
+        re.search(r"\bnot\s+running\b", low)
+        or re.search(r"\bstopped\b", low)
+        or "已停止" in txt
+        or "未运行" in txt
+    )
+    low_without_not_running = re.sub(r"\bnot\s+running\b", "", low)
+    has_running = bool(re.search(r"\brunning\b", low_without_not_running) or "运行中" in txt)
+    if has_running and has_stopped:
+        return "partial", []
+    if has_stopped:
+        return "stopped", []
+    if has_running:
+        return "running", []
+    return "unknown", []
+
+
+def parse_service_status(raw_text: str) -> str:
+    """Classify `pj privsvr-option -o status` output into running | partial | stopped | unknown."""
+    state, _ = parse_service_status_detail(raw_text)
+    return state
 
 
 def parse_version_info(raw_text: str) -> dict[str, Any]:
@@ -1158,19 +1206,27 @@ def op_status(
         st_cmd = render_command(commands, "status", server["ssh_home"])
         _, st_out, st_err = ssh.run(st_cmd, timeout=30)
         st_raw = (st_out + "\n" + st_err).strip()
-        service_state = parse_service_status(st_raw)
+        service_state, stopped_services = parse_service_status_detail(st_raw)
+        if service_state == "partial":
+            detail = "、".join(stopped_services) if stopped_services else "存在未运行进程"
+            emitter.log("FAIL", f"服务部分异常：{detail} 未运行")
 
         ver_cmd = render_command(commands, "print_version", server["ssh_home"])
         _, ver_out, ver_err = ssh.run(ver_cmd, timeout=30)
         ver_info = parse_version_info((ver_out + "\n" + ver_err).strip())
 
         psp_cfg = load_psp_cfg(psp_dir)
+        if service_state == "partial":
+            preview = ", ".join(stopped_services[:4]) + ("…" if len(stopped_services) > 4 else "")
+            svc_desc = f"部分异常（未运行：{preview}）" if preview else "部分异常"
+        else:
+            svc_desc = {"running": "运行中", "stopped": "已停止"}.get(service_state, service_state)
         if do_lock and not locked:
             summary_msg = f"已连接 {server['name']}，但锁服失败：{lock_msg}"
         elif locked:
-            summary_msg = f"已连接并锁定 {server['name']} · 服务：{service_state}"
+            summary_msg = f"已连接并锁定 {server['name']} · 服务：{svc_desc}"
         else:
-            summary_msg = f"已连接 {server['name']} · 服务：{service_state}"
+            summary_msg = f"已连接 {server['name']} · 服务：{svc_desc}"
         snap = {
             "success": True,
             "server": server["name"],
@@ -1179,6 +1235,7 @@ def op_status(
             "lock_owner": lock_owner,
             "lock_message": lock_msg,
             "service_state": service_state,
+            "stopped_services": stopped_services,
             "status_raw": st_raw,
             "version_summary": ver_info["summary"],
             "version_raw": ver_info["raw"],
@@ -1240,18 +1297,38 @@ def _wait_service_state(
     target_state: str,
     emitter: EventEmitter,
     max_wait_sec: int = 120,
-) -> str:
+) -> tuple[str, list[str], str]:
     st_cmd = render_command(commands, "status", home_path)
     deadline = time.monotonic() + max_wait_sec
     last_state = "unknown"
+    last_stopped: list[str] = []
+    last_raw = ""
+    stable_partial_key: Optional[tuple[str, ...]] = None
+    stable_partial_hits = 0
     while time.monotonic() < deadline:
         _, out, err = ssh.run(st_cmd, timeout=20)
-        last_state = parse_service_status((out + "\n" + err).strip())
+        last_raw = (out + "\n" + err).strip()
+        last_state, last_stopped = parse_service_status_detail(last_raw)
         if last_state == target_state:
-            return last_state
-        emitter.log("INFO", f"等待服务变为 {target_state}（当前：{last_state}）…")
+            return last_state, last_stopped, last_raw
+        if target_state == "running" and last_state == "partial" and last_stopped:
+            key = tuple(last_stopped)
+            if key == stable_partial_key:
+                stable_partial_hits += 1
+            else:
+                stable_partial_key = key
+                stable_partial_hits = 1
+            # Fail fast once the exact same processes remain stopped for ~15s after start returned.
+            if stable_partial_hits >= 6:
+                emitter.log("FAIL", f"进程持续未启动（{', '.join(last_stopped)}），停止继续等待")
+                return last_state, last_stopped, last_raw
+        else:
+            stable_partial_key = None
+            stable_partial_hits = 0
+        extra = f"（未运行：{', '.join(last_stopped[:4])}）" if last_stopped else ""
+        emitter.log("INFO", f"等待服务变为 {target_state}（当前：{last_state}{extra}）…")
         time.sleep(2.5)
-    return last_state
+    return last_state, last_stopped, last_raw
 
 
 def op_service(
@@ -1277,11 +1354,24 @@ def op_service(
         emitter.log("INFO", f"正在对 {server['name']} 执行「{label}」…")
         script = render_command(commands, cmd_name, server["ssh_home"])
         code, _ = ssh.run_stream(script, emitter, timeout=300)
-        final_state = _wait_service_state(ssh, commands, server["ssh_home"], target_state, emitter, max_wait_sec=120)
+        final_state, stopped_services, status_raw = _wait_service_state(
+            ssh, commands, server["ssh_home"], target_state, emitter, max_wait_sec=120
+        )
         ok = code == 0 and final_state == target_state
-        msg = f"{label}{'完成' if ok else '已发送'}（当前状态：{final_state}）"
-        emitter.log("OK" if ok else "WARN", msg)
-        res = {"success": ok, "service_state": final_state, "message": msg}
+        if final_state == "partial":
+            detail = ", ".join(stopped_services) if stopped_services else "部分进程"
+            msg = f"{label}异常：部分进程未运行（{detail}）"
+            emitter.log("FAIL", msg)
+        else:
+            msg = f"{label}{'完成' if ok else '已发送'}（当前状态：{final_state}）"
+            emitter.log("OK" if ok else "WARN", msg)
+        res = {
+            "success": ok,
+            "service_state": final_state,
+            "stopped_services": stopped_services,
+            "status_raw": status_raw,
+            "message": msg,
+        }
         emitter.emit("result", **res)
         return res
     finally:
@@ -1424,7 +1514,25 @@ def op_upload(
             ssh.run_stream(render_command(commands, "stop", server["ssh_home"]), emitter, timeout=180)
             _wait_service_state(ssh, commands, server["ssh_home"], "stopped", emitter, max_wait_sec=90)
             ssh.run_stream(render_command(commands, "start", server["ssh_home"]), emitter, timeout=240)
-            _wait_service_state(ssh, commands, server["ssh_home"], "running", emitter, max_wait_sec=120)
+            final_state, stopped_services, status_raw = _wait_service_state(
+                ssh, commands, server["ssh_home"], "running", emitter, max_wait_sec=120
+            )
+            if final_state != "running":
+                detail = ", ".join(stopped_services) if stopped_services else final_state
+                msg = f"资源已上传（{uploaded_cnt} 个），但重启后服务异常（未运行：{detail}）"
+                emitter.log("FAIL", msg)
+                res = {
+                    "success": False,
+                    "uploaded_count": uploaded_cnt,
+                    "deleted_count": len(deleted),
+                    "service_state": final_state,
+                    "stopped_services": stopped_services,
+                    "status_raw": status_raw,
+                    "message": msg,
+                    "error": msg,
+                }
+                emitter.emit("result", **res)
+                return res
 
         elapsed = time.monotonic() - t0
         msg = f"上传{'并热更' if mode == 'reload' else ('并重启' if mode == 'restart' else '')}完成：上传 {uploaded_cnt} 个、删除 {len(deleted)} 个（耗时 {elapsed:.1f}s）"
