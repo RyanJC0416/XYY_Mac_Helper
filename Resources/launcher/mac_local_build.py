@@ -975,6 +975,7 @@ def scan_artifacts(build_root: str, unity_dir: str, share_app_path: str = "") ->
 
     items: list[dict[str, Any]] = []
     packaged_app_names: set[str] = set()
+    packaged_pkg_names: set[str] = set()
     newest_packaged_mtime = 0.0
 
     # 1. Versioned package directories staged by run_osx_build.sh: Build/OSX/Packages/XYY_Mac_CL<cl>_<ts>/*.app
@@ -1027,6 +1028,8 @@ def scan_artifacts(build_root: str, unity_dir: str, share_app_path: str = "") ->
                     bts_val = bts_val or p_ts
                 if not pkg_val:
                     pkg_val = mac_lan_dist.format_xyy_package_name(cl_val, bts_val) if (cl_val and bts_val) else pkg_dir_name
+                if pkg_val:
+                    packaged_pkg_names.add(pkg_val)
                 running_pids = mac_lan_dist.list_running_mac_app_pids(app_path)
                 is_shared = bool(real_share and os.path.realpath(app_path) == real_share)
                 items.append({
@@ -1067,7 +1070,9 @@ def scan_artifacts(build_root: str, unity_dir: str, share_app_path: str = "") ->
                             cl_val = cl_val or p_cl
                             bts_val = bts_val or p_ts
                             pkg_val = mac_lan_dist.format_xyy_package_name(cl_val, bts_val)
-                    # Avoid duplicating the unversioned Players/Summer.app scratch copy when Packages/ already holds it
+                    # Avoid duplicating Players/Summer.app scratch copy when Packages/ already holds the staged build
+                    if pkg_val and pkg_val in packaged_pkg_names:
+                        continue
                     if not pkg_val and name in packaged_app_names and mtime <= newest_packaged_mtime + 120.0:
                         continue
                     _, size_b, _ = _dir_size_no_symlinks(p)
@@ -2172,11 +2177,22 @@ def op_mac_build_run(
 
     elapsed = int(time.monotonic() - t0)
     osx_dir = _resolve_build_osx_dir(build_root, unity_dir)
+    packages_dir = os.path.join(osx_dir, "Packages")
     players_dir = os.path.join(osx_dir, "Players")
     archives_dir = os.path.join(osx_dir, "Archives")
 
-    app_path = ""
-    if os.path.isdir(players_dir):
+    # Prefer the versioned, signed .app staged by run_osx_build.sh in Build/OSX/Packages/<package_name>/
+    staged_app_path = ""
+    staged_pkg_dir = os.path.join(packages_dir, package_name)
+    if os.path.isdir(staged_pkg_dir) and not os.path.islink(staged_pkg_dir):
+        for n in sorted(os.listdir(staged_pkg_dir)):
+            cand = os.path.join(staged_pkg_dir, n)
+            if n.endswith(".app") and os.path.isdir(cand) and not os.path.islink(cand):
+                staged_app_path = cand
+                break
+
+    app_path = staged_app_path
+    if not app_path and os.path.isdir(players_dir):
         apps = [
             os.path.join(players_dir, n)
             for n in os.listdir(players_dir)
@@ -2188,7 +2204,11 @@ def op_mac_build_run(
 
     archive_path = ""
     size_bytes = 0
-    if rc == 0 and app_path:
+    if rc == 0 and staged_app_path:
+        # run_osx_build.sh already staged & ad-hoc signed Packages/<package_name>/*.app;
+        # skip redundant 20GB Archives/*.tar.gz compression (LAN Host builds its own cache on demand).
+        _, size_bytes, _ = _dir_size_no_symlinks(staged_app_path)
+    elif rc == 0 and app_path:
         if emitter:
             emitter.emit(
                 "progress",
