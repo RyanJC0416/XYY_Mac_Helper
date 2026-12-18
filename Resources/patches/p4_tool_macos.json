@@ -78,5 +78,77 @@
     "replace": "                Rect desktop = Application.platform == RuntimePlatform.OSXEditor ? EditorGUIUtility.GetMainWindowPosition() : UnityEditorInternal.InternalEditorUtility.GetBoundsOfDesktopAtPoint(pos.center); // [XYY_Mac_Helper]"
    }
   ]
+ },
+ {
+  "id": "wins-screen-manager-macos",
+  "relativePath": "Packages/com.wins.unityeditor/Editor/UIElements/EditorMenu/ScreenManager.cs",
+  "rules": [
+   {
+    "find": "    internal static class ScreenManager\n    {\n        private static readonly float windowsDPIBenchmarkValue = 96f;\n\n#if UNITY_EDITOR_WIN\n        [DllImport(\"Shcore.dll\")]\n        private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);\n        [DllImport(\"user32.dll\")]\n        private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnum lpfnEnum, IntPtr dwData);\n#endif\n\n",
+    "replace": "    internal static class ScreenManager\n    {\n#if UNITY_EDITOR_WIN\n        private static readonly float windowsDPIBenchmarkValue = 96f;\n\n        [DllImport(\"Shcore.dll\")]\n        private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);\n        [DllImport(\"user32.dll\")]\n        private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnum lpfnEnum, IntPtr dwData);\n\n        private static readonly Dictionary<ulong, float> monitorDPIDictionary = new Dictionary<ulong, float>();\n#endif\n\n"
+   },
+   {
+    "find": "\n        private static readonly List<float> dpiList = new List<float>();\n        private static readonly Dictionary<ulong, float> monitorDPIDictionary = new Dictionary<ulong, float>();\n\n        static ScreenManager()\n",
+    "replace": "\n        private static readonly List<float> dpiList = new List<float>();\n\n        static ScreenManager()\n"
+   },
+   {
+    "find": "            Screen.GetDisplayLayout(displayInfoList);\n\n#if UNITY_EDITOR_OSX\n            for (int i = 0; i < displayInfoList.Count; i++) dpiList.Add(global::UnityEditor.EditorGUIUtility.pixelsPerPoint);\n#else\n            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, Function, IntPtr.Zero);\n#endif\n\n",
+    "replace": "            Screen.GetDisplayLayout(displayInfoList);\n\n#if UNITY_EDITOR_WIN\n            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, Function, IntPtr.Zero);\n            FieldInfo fieldInfo = typeof(DisplayInfo).GetField(\"handle\", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);\n#endif\n\n"
+   },
+   {
+    "find": "            workAreaList = new List<Vector2>(displayInfoList.Count);\n\n            FieldInfo fieldInfo = typeof(DisplayInfo).GetField(\"handle\", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);\n\n            Vector2 current = Vector2.zero;\n            for (int i = 0; i < displayInfoList.Count; i++)\n            {\n                DisplayInfo displayInfo = displayInfoList[i];\n                ulong handle = (ulong)fieldInfo.GetValue(displayInfo);\n                float dpi = monitorDPIDictionary[handle];\n                dpiList.Add(dpi);\n\n",
+    "replace": "            workAreaList = new List<Vector2>(displayInfoList.Count);\n\n            float fallbackDpi = Mathf.Max(1f, global::UnityEditor.EditorGUIUtility.pixelsPerPoint);\n            Vector2 current = Vector2.zero;\n            for (int i = 0; i < displayInfoList.Count; i++)\n            {\n                DisplayInfo displayInfo = displayInfoList[i];\n#if UNITY_EDITOR_WIN\n                ulong handle = fieldInfo != null ? (ulong)fieldInfo.GetValue(displayInfo) : 0UL;\n                float dpi = monitorDPIDictionary.TryGetValue(handle, out float monitorDpi) && monitorDpi > 0f ? monitorDpi : fallbackDpi;\n#else\n                float dpi = fallbackDpi;\n#endif\n                dpiList.Add(dpi);\n\n"
+   },
+   {
+    "find": "            }\n\n#if !UNITY_EDITOR_OSX\n            static bool Function(IntPtr hMon, IntPtr hdc, IntPtr rectPtr, IntPtr data)\n            {\n                if (GetDpiForMonitor(hMon, 0, out uint dx, out uint dy) == 0) monitorDPIDictionary.Add((ulong)hMon.ToInt64(), dx / windowsDPIBenchmarkValue);\n                return true;\n            }\n",
+    "replace": "            }\n\n#if UNITY_EDITOR_WIN\n            static bool Function(IntPtr hMon, IntPtr hdc, IntPtr rectPtr, IntPtr data)\n            {\n                if (GetDpiForMonitor(hMon, 0, out uint dx, out uint dy) == 0) monitorDPIDictionary[(ulong)hMon.ToInt64()] = dx / windowsDPIBenchmarkValue;\n                return true;\n            }\n"
+   },
+   {
+    "find": "        public static Vector2 GetWorkAreaSize(Vector2 screenPoint)\n        {\n            float width = screenPoint.x;\n            for (int i = 0; i < screenList.Count; i++)\n",
+    "replace": "        public static Vector2 GetWorkAreaSize(Vector2 screenPoint)\n        {\n            if (workAreaList.Count == 0) return new Vector2(Screen.currentResolution.width, Screen.currentResolution.height);\n            float width = screenPoint.x;\n            for (int i = 0; i < screenList.Count; i++)\n"
+   },
+   {
+    "find": "        public static float GetPixelsPerPoint(Vector2 screenPoint)\n        {\n            float width = screenPoint.x;\n            for (int i = 0; i < screenList.Count; i++)\n",
+    "replace": "        public static float GetPixelsPerPoint(Vector2 screenPoint)\n        {\n            if (dpiList.Count == 0) return Mathf.Max(1f, global::UnityEditor.EditorGUIUtility.pixelsPerPoint);\n            float width = screenPoint.x;\n            for (int i = 0; i < screenList.Count; i++)\n"
+   },
+   {
+    "find": "        }\n\n        private delegate bool MonitorEnum(IntPtr hMonitor, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData);\n    }\n}",
+    "replace": "        }\n\n#if UNITY_EDITOR_WIN\n        private delegate bool MonitorEnum(IntPtr hMonitor, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData);\n#endif\n    }\n}"
+   }
+  ]
+ },
+ {
+  "id": "wins-search-menu-window-macos",
+  "relativePath": "Packages/com.wins.unityeditor/Editor/UIElements/EditorMenu/SearchMenuWindow.cs",
+  "rules": [
+   {
+    "find": "        static SearchMenuWindow()\n        {\n            AssemblyReloadEvents.beforeAssemblyReload += () =>\n            {\n                if (currentWindow == null) return;\n                currentWindow.Close();\n                currentWindow = null;\n            };\n        }\n\n",
+    "replace": "        static SearchMenuWindow()\n        {\n            EditorApplication.focusChanged += _ => CloseAllWindow();\n            AssemblyReloadEvents.beforeAssemblyReload += CloseAllWindow;\n        }\n\n        private static void CloseAllWindow()\n        {\n            foreach (var window in Resources.FindObjectsOfTypeAll<SearchMenuWindow>()) window.Close();\n            currentWindow = null;\n        }\n\n"
+   },
+   {
+    "find": "        public static SearchMenuWindow ShowByIndex(Vector2 screenPointBottom, Vector2 screenPointTop, IList<string> searchTextList, string input, Func<int, VisualElement> itemDrawFunction = null)\n        {\n            EnsureEditorSearchMenu();\n            currentWindow = CreateInstance<SearchMenuWindow>();\n",
+    "replace": "        public static SearchMenuWindow ShowByIndex(Vector2 screenPointBottom, Vector2 screenPointTop, IList<string> searchTextList, string input, Func<int, VisualElement> itemDrawFunction = null)\n        {\n            if (currentWindow != null) currentWindow.Close();\n\n            EnsureEditorSearchMenu();\n            currentWindow = CreateInstance<SearchMenuWindow>();\n"
+   },
+   {
+    "find": "\n            EditorWindow.ShowPopupWithoutFocus(currentWindow);\n            //winSTIPS: 在Show之后再处理, 否则不生效\n            currentWindow.minSize = new Vector2(0f, 0f);\n            currentWindow.rootVisualElement.panel.visualTree.Q<IMGUIContainer>().RemoveFromHierarchy();\n\n            currentWindow.Initialize(screenPointBottom, screenPointTop, searchTextList, input, itemDrawFunction);\n            return currentWindow;\n        }\n",
+    "replace": "\n            EditorWindow.ShowPopupWithoutFocus(currentWindow);\n            try\n            {\n                //winSTIPS: 在Show之后再处理, 否则不生效\n                currentWindow.minSize = new Vector2(0f, 0f);\n                currentWindow.rootVisualElement.panel.visualTree.Q<IMGUIContainer>()?.RemoveFromHierarchy();\n\n                currentWindow.Initialize(screenPointBottom, screenPointTop, searchTextList, input, itemDrawFunction);\n            }\n            catch\n            {\n                if (currentWindow != null) currentWindow.Close();\n                throw;\n            }\n            return currentWindow;\n        }\n"
+   },
+   {
+    "find": "        private void OnEnable()\n        {\n            rootVisualElement.Add(editorSearchMenu);\n        }\n",
+    "replace": "        private void OnEnable()\n        {\n            // Domain Reload 后残留的孤儿弹窗没有绑定的搜索菜单，延迟关闭避免无法关闭的空窗口常驻。\n            if (editorSearchMenu == null)\n            {\n                EditorApplication.delayCall += () =>\n                {\n                    if (this != null && !ReferenceEquals(currentWindow, this)) Close();\n                };\n                return;\n            }\n            rootVisualElement.Add(editorSearchMenu);\n        }\n"
+   },
+   {
+    "find": "                elementTweener?.Stop();\n                currentWindow = null;\n                editorSearchMenu.Release();\n            }\n            if (lastFocusWindow != null) lastFocusWindow.Focus();\n",
+    "replace": "                elementTweener?.Stop();\n                currentWindow = null;\n                editorSearchMenu?.Release();\n            }\n            if (lastFocusWindow != null) lastFocusWindow.Focus();\n"
+   },
+   {
+    "find": "\n            //winSTIPS 2026.04.18: Unity6.2在窗口大小为0时不会对VisualElement布局，为了处理这个问题，将大小改为1，同时将位置远离屏幕。\n            position = new Rect(float.MinValue, float.MinValue, 1f, 1f);\n\n            editorSearchMenu.maxHeight = Math.Max(workAreaSize.y - screenPointBottom.y, screenPointTop.y);\n",
+    "replace": "\n            //winSTIPS 2026.04.18: Unity6.2在窗口大小为0时不会对VisualElement布局，为了处理这个问题，将大小改为1，同时将位置远离屏幕。\n            position = new Rect(-100000f, -100000f, 1f, 1f);\n\n            editorSearchMenu.maxHeight = Math.Max(workAreaSize.y - screenPointBottom.y, screenPointTop.y);\n"
+   },
+   {
+    "find": "                elementTweener = editorSearchMenu.DoLerp01(ElementUtility.defaultAnimationDuration, value =>\n                {\n                    float height = value * size.y;\n                    position = new Rect(CalculateWindowPosition(height), size.SetY(height));\n",
+    "replace": "                elementTweener = editorSearchMenu.DoLerp01(ElementUtility.defaultAnimationDuration, value =>\n                {\n                    if (this == null) return;\n                    float height = value * size.y;\n                    position = new Rect(CalculateWindowPosition(height), size.SetY(height));\n"
+   }
+  ]
  }
 ]

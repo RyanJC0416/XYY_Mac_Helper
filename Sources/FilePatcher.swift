@@ -137,6 +137,8 @@ enum AdaptationCatalog {
         case "cutscene-video-macos": return "Cutscene 视频对比 macOS 兼容"
         case "timeline-addtrack-menu-macos": return "Timeline 加号建轨菜单 macOS 屏幕边界兼容（防 Not implemented on OSX）"
         case "ainpc-debugger-window-macos": return "AINpc 调试浮窗 macOS 屏幕边界兼容（防 Not implemented on OSX）"
+        case "wins-screen-manager-macos": return "世界编辑器 ScreenManager macOS DPI/屏幕布局兼容（隔离 Win32 API）"
+        case "wins-search-menu-window-macos": return "SearchMenuWindow 弹窗防空窗残留与异常安全关闭（macOS）"
         case "unity-mcp-lifecycle-macos": return "macOS 原生拉起 McpServer.dll（自动查 dotnet + RollForward）"
         case "osx-conn-login-type": return "补齐 OSXPlayer 登录握手平台映射（防服务端踢断）"
         case "osx-svo-pathfinder-skip": return "macOS 跳过 Windows 独占 EcoSVO 寻路插件加载"
