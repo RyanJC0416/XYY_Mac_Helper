@@ -23,12 +23,15 @@ namespace Performance.MacGPU
         [Tooltip("总开关。关闭后本组件除心跳外不干预任何渲染设置。")]
         public bool enableRenderingAdaptation = true;
 
-        [Tooltip("【危险】允许在 Editor 的 Play 里改序列化状态（画质档位 / RenderScale / VSync / 相机 HDR）。\n"
-                 + "默认 false：Editor 下只做纯运行时的事（Metal buffer 兜底、日志、报告），\n"
-                 + "因为 ApplyQualityLevel / SetActive / asset.renderScale 改的都是资产里的序列化字段，\n"
-                 + "Unity 退出 Play 时会把它写回 urp_renderer.asset（实测会改动 88 行，包括把\n"
-                 + "[Engine]GPU Particle 的 m_Active 改成 0）。打包版（Player）不受此限制，始终完整生效。")]
-        public bool allowEditorSerializedMutation = false;
+        [Tooltip("允许在 Editor 的 Play 里应用内存态画质封顶 / RenderScale / 相机设置。\n"
+                 + "MacGPUSafeGuard 已在进 Play 前通过 SessionState 快照全部渲染资产并在退出 Play 时\n"
+                 + "原样还原 + ClearDirty（零写盘），同时 Editor 下不碰 QualitySettings.vSyncCount。\n"
+                 + "打包版（Player）始终完整生效。")]
+        public bool allowEditorSerializedMutation = true;
+
+        [Tooltip("即使本机 PlayerPrefs 已有 F2 画质存档，进入时仍将高于 Mac 上限的项压回封顶档位\n"
+                 + "（只压高不抬低；玩家在会话内手动通过 F2 调高的项不会被每帧覆盖）。")]
+        public bool enforceMacCeilingsOverSavedPrefs = true;
 
         [Tooltip("仅当显存/驱动为 Metal 时生效。Windows/Linux 与 DX 路径完全不动。")]
         public bool enableOnlyOnMetal = true;
@@ -37,10 +40,10 @@ namespace Performance.MacGPU
         [Tooltip("GI（SSGI）：0=关，1=低，2=中，3=高。Mac 默认 0 —— 屏幕空间光追类，按红线可以丢。")]
         [Range(0, 3)] public int maxGIQuality = 0;
 
-        [Tooltip("反射：0=低，1=中，2=高，3=极高。Mac 默认 2（高）——\n"
-                 + "注意项目的 SSR 档位表里 0/1 是 enableSSR=0（水面屏幕空间反射会被关掉），\n"
-                 + "只有 >=2 才保留 SSR。按\"别全降级\"的红线，默认给 2：SSR 半分辨率 32 步 + 平面反射 0.33/4 层。")]
-        [Range(0, 3)] public int maxReflectionQuality = 2;
+        [Tooltip("反射：0=低，1=中，2=高，3=极高。Mac 默认 1（中）——\n"
+                 + "实查 SSRQualityData.asset 档 1 已开启 enableSSR=1（半分辨率 32 步、关闭额外 PBR 累积），\n"
+                 + "ReflectionQualityData 档 1 为 0.33/4 层平面反射，比档 2（0.5/6 层+PBR 累积）省约一半带宽且保留水面反射。")]
+        [Range(0, 3)] public int maxReflectionQuality = 1;
 
         [Tooltip("体积云：0=低，1=中，2=高，3=极高。Mac 默认 0 —— 步数最低，云还在，不是关掉。")]
         [Range(0, 3)] public int maxCloudQuality = 0;
@@ -48,17 +51,64 @@ namespace Performance.MacGPU
         [Tooltip("后处理（景深）：0=关，1=低，2=中，3=高，4=极高。Mac 默认 1 —— 1/4 分辨率。")]
         [Range(0, 4)] public int maxPostProcessingQuality = 1;
 
-        [Tooltip("阴影：0=关，1=低，2=中，3=高，4=极高。Mac 默认 2 —— 只降附加光阴影档位与接触阴影采样。")]
-        [Range(0, 4)] public int maxShadowQuality = 2;
+        [Tooltip("阴影：0=关，1=低，2=中，3=高，4=极高。Mac 默认 1 —— 平衡档：\n"
+                 + "ContactShadows 6 采样无时域开销、角色阴影 128px/2048单页/36m、Clipmap 256m，大幅降 Metal 阴影开销。")]
+        [Range(0, 4)] public int maxShadowQuality = 1;
 
-        [Tooltip("环境光遮蔽（GTAO）：0=关，1=低，2=中，3=高。Mac 默认 1。")]
+        [Tooltip("环境光遮蔽（GTAO）：0=关，1=低，2=中，3=高。Mac 默认 1（半分辨率 4 步）。")]
         [Range(0, 3)] public int maxAmbientOcclusionQuality = 1;
 
-        [Tooltip("雾（高度雾/体积雾）：0=关，1=低，2=中，3=高。Mac 默认 1 —— 雾保留（低档），不再整体消失。")]
+        [Tooltip("雾（高度雾/体积雾）：0=关，1=低，2=中，3=高。Mac 默认 1 —— 体积光 32 切片（相比 96 切片提速约 3 倍）。")]
         [Range(0, 3)] public int maxFogQuality = 1;
 
-        [Tooltip("抗锯齿（TAA 质量档）：0=低，1=中，2=高，3=极高。Mac 默认 2。TAA 同时承担时域降噪，关掉会让 SSGI/云/雾出噪点。")]
-        [Range(0, 3)] public int maxAntiAliasingQuality = 2;
+        [Tooltip("抗锯齿（TAA 质量档）：0=低，1=中，2=高，3=极高。Mac 默认 1（中档，保留时域降噪且省算力）。")]
+        [Range(0, 3)] public int maxAntiAliasingQuality = 1;
+
+        [Tooltip("世界风场（WorldWindField）：0=极低，1=低，2=中，3=高，4=极致。Mac 默认 1（768 图集/8 局域风）。")]
+        [Range(0, 4)] public int maxWorldWindQuality = 1;
+
+        [Tooltip("同时开启 GTAO 与 HBAO 时禁用重复的 HorizonBasedAmbientOcclusionFeature，避免双份全屏 AO 开销。")]
+        public bool disableRedundantAoOnMac = true;
+
+        [Tooltip("禁用平面反射（SsprRendererFeature）：每个反射平面会在 CPU 上重跑一遍全场景剔除与绘制；关闭后水面仍保留 SSR 反射。")]
+        public bool disablePlanarReflectionOnMac = true;
+
+        [Tooltip("关闭重型修饰 Pass（CurlWind / 场景交互足迹 / 重复云影），保留主阴影、天空雾、体积云、草地、水面 SSR 与技能特效。")]
+        public bool disableHeavySecondaryPassesOnMac = true;
+
+        [Tooltip("Apple Silicon TBDR 带宽优化：启用 URP StoreActionsOptimization.Discard，避免不必要的片上瓦片回写显存。")]
+        public bool optimizeMetalStoreActions = true;
+
+        [Header("CPU 渲染剔除与阴影降载（大世界 Apple Silicon 主瓶颈）")]
+        [Tooltip("开启 Mac 平衡档 CPU 渲染优化：压缩 Clipmap 阴影每帧轮询级联数、点光剔除距离与大世界 LOD/草距离，退出 Play 自动还原。")]
+        public bool enableCpuRenderBudgetOnMac = true;
+
+        [Tooltip("Clipmap 阴影每帧轮询刷新级联数上限（工程默认 3，改为 1 可砍掉 ~60% 阴影投射体 CPU 剔除）。")]
+        [Range(1, 3)] public int clipmapMaxPollingCascades = 1;
+
+        [Tooltip("Clipmap 远级联刷新间隔帧数（工程默认 1，改为 2 隔帧刷新远景阴影）。")]
+        [Range(1, 4)] public int clipmapIntervalFrames = 2;
+
+        [Tooltip("Clipmap 主光阴影最大距离（工程默认 512m，压到 180m 显著减少远景阴影绘制提交）。")]
+        [Range(80f, 512f)] public float clipmapMaxDistance = 180f;
+
+        [Tooltip("Mac 上关闭点光/聚光阴影（保留主太阳光阴影 + ContactShadows + 角色阴影），大幅降低多光源场景 CPU 提交。")]
+        public bool disableAdditionalLightShadowsOnMac = true;
+
+        [Tooltip("点光剔除距离上限（工程默认 500m，压到 120m 避免百盏远景灯参与 CPU 光源剔除）。")]
+        [Range(40f, 500f)] public float punctualCullDistanceCap = 120f;
+
+        [Tooltip("大世界 LOD 距离缩放倍率（1.0 = 原样；0.75 = 平衡降载，仅在 BigWorld 场景切入时生效一次并退出还原）。")]
+        [Range(0.4f, 1.0f)] public float bigWorldLodDisScaleFactor = 0.75f;
+
+        [Tooltip("草绘制距离缩放倍率（1.0 = 原样；0.65 = 保留近中景草丛，减少远景草剔除与填充率）。")]
+        [Range(0.3f, 1.0f)] public float grassDistanceScaleFactor = 0.65f;
+
+        [Tooltip("Unity 全局 QualitySettings.lodBias 缩放倍率（1.0 = 原样；0.75 = 平衡档，退出自动还原）。")]
+        [Range(0.5f, 1.0f)] public float lodBiasScaleFactor = 0.75f;
+
+        [Tooltip("主相机远裁剪面封顶（米；0 = 不改；450m 保留远山与云海，减少极远景剔除）。")]
+        public float cameraFarClipCap = 450f;
 
         [Header("体积云")]
         [Tooltip("Mac/Metal 上整体关闭体积云（VolumetricCloudsSystemRenderFeature.SetActive(false) + 关掉预计算 enable）。\n"
@@ -86,8 +136,8 @@ namespace Performance.MacGPU
                  + "33 ≈ 60fps 下留两帧的余量。")]
         [Range(8, 200)] public int cloudFrameBudgetMs = 33;
 
-        [Tooltip("自适应允许的最大块数/帧。低档一块是 32³，8 块约 26 万体素，通常 20ms 以内。")]
-        [Range(1, 60)] public int cloudLoadPerFrameMax = 8;
+        [Tooltip("自适应允许的最大块数/帧。低档一块是 32³，4 块约 13 万体素，避免重图预计算拖慢帧率。")]
+        [Range(1, 60)] public int cloudLoadPerFrameMax = 4;
 
         [Tooltip("四层体积云（穹顶/铺底/WorldVDB/ObjectVDB）光步进上限，防止高档 32 步光采样拖垮 Metal 追踪。")]
         [Range(2, 16)] public int cloudMaxLightSteps = 6;
@@ -98,6 +148,11 @@ namespace Performance.MacGPU
         [Header("分辨率与帧率")]
         [Tooltip("渲染比例上限。1.0 = 不缩放。低于 1 走项目 URP Asset 的上采样滤波器（FSR）。")]
         [Range(0.5f, 1.0f)] public float renderScale = 0.85f;
+
+        [Tooltip("Retina / 高分屏像素预算上限（默认 1920×1080 = 2,073,600 像素；0 = 不按像素封顶）。\n"
+                 + "MacBook Pro Retina 2× 下 GameView/全屏常达 2880×1620~3456×2234（4 倍像素量），\n"
+                 + "按该预算自动折算 renderScale + FSR 上采样，可削减 50%+ 像素着色与后处理负载且保持清晰。")]
+        public int targetMaxRenderPixels = 1920 * 1080;
 
         [Tooltip("目标帧率。0 = 不限制（跟随 VSync）。MacBook Pro 内建屏 VSync=1 时是 120Hz，若要 60fps 目标且屏幕支持半刷新率 VSync，会自动用 VSync=2。")]
         public int targetFrameRate = 60;
@@ -182,33 +237,40 @@ namespace Performance.MacGPU
         [Tooltip("MagicaCloth 单帧最多模拟次数。0 = 不改。建议 2，掉帧时不会补跑多帧导致雪崩。")]
         public int magicaMaxSimulationCountPerFrame = 0;
 
-        [Header("自适应（只在持续过载时动，不做 v1 的 0.9→0.5 连降）")]
-        [Tooltip("开启后：连续 N 帧超过阈值才把渲染比例下调一档，且只降一次，不在同一会话反复降。")]
+        [Header("自适应（按实际帧时平滑降档，空闲时自动回升）")]
+        [Tooltip("开启后：连续 N 帧超过阈值才把渲染比例下调一档，避免持续掉帧。")]
         public bool enableAdaptiveRenderScale = true;
 
         [Tooltip("单帧耗时警戒线（毫秒）。60fps 目标下 20ms 即算过载。")]
         public float frameTimeWarningThresholdMs = 20f;
 
         [Tooltip("连续多少帧过载才降一档。")]
-        [Range(10, 240)] public int consecutiveDangerFramesToTrigger = 90;
+        [Range(10, 240)] public int consecutiveDangerFramesToTrigger = 45;
 
         [Tooltip("单次最多降多少（渲染比例）。降完不低于 renderScaleFloor。")]
-        [Range(0.05f, 0.3f)] public float adaptiveRenderScaleStep = 0.1f;
+        [Range(0.05f, 0.3f)] public float adaptiveRenderScaleStep = 0.08f;
 
         [Tooltip("自适应渲染比例下限。低于这个值画面糊得不值当，宁可掉帧。")]
-        [Range(0.4f, 1.0f)] public float renderScaleFloor = 0.6f;
+        [Range(0.4f, 1.0f)] public float renderScaleFloor = 0.55f;
 
         [Tooltip("每次进程最多降几档。")]
-        [Range(0, 4)] public int maxAdaptiveSteps = 1;
+        [Range(0, 4)] public int maxAdaptiveSteps = 3;
+
+        [Tooltip("当连续 180 帧平均帧时低于 12ms（>83fps）时自动回升一档渲染比例。")]
+        public bool enableAdaptiveStepUp = true;
 
         [Header("Mac Editor 流畅度（纯运行时，不写盘）")]
         [Tooltip("Editor Play Mode 期间禁止资产库自动刷新（AssetDatabase.DisallowAutoRefresh），\n"
                  + "避免从 QAGMPanel / 终端切回 Unity 时触发 18 万资产扫描导致 1~4 秒卡死。退出 Play 自动恢复。")]
         public bool disallowAutoRefreshInPlayMode = true;
 
-        [Tooltip("Mac 上关闭普通日志（LogType.Log）的调用栈捕获（保留 Warning/Error/Exception 调用栈）。\n"
+        [Tooltip("Mac 上关闭普通日志（LogType.Log）的调用栈捕获（保留 Error/Exception 调用栈）。\n"
                  + "项目大量 ClientSync/Battle 普通日志在 Editor 下抓全栈会显著拖慢主线程并撑爆 Editor.log。退出 Play 自动还原。")]
         public bool disableInfoLogStackTraceOnMac = true;
+
+        [Tooltip("Mac 上同步关闭 Warning 日志（LogType.Warning）的调用栈捕获（保留 Error/Exception/Assert 调用栈）。\n"
+                 + "实测单次会话 GameObjectPool/xasset/Summer.Log:Warn 可触发 3.8 万条 Warning 全栈，严重拖慢主线程。退出 Play 自动还原。")]
+        public bool disableWarningLogStackTraceOnMac = true;
 
         [Tooltip("Editor Play Mode 下使用纯运行时的 Application.targetFrameRate 限帧（不写 QualitySettings.vSyncCount）。\n"
                  + "避免 Editor 跑满帧空转导致发热和 GPU 队列积压。退出 Play 自动还原。")]

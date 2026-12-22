@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using UnityEngine;
 using UnityEngine.Rendering;
+using EcoEngine.BigWorld;
 using EcoEngine.Rendering;
 using EcoEngine.Rendering.Universal;
 
@@ -40,13 +42,34 @@ namespace Performance.MacGPU
         private static readonly List<string> s_report = new List<string>(16);
         private static readonly List<string> s_dropped = new List<string>(4);
         private static readonly HashSet<int> s_camerasDone = new HashSet<int>();
+        private static Camera[] s_cameraBuf = new Camera[8];
 
         private static bool s_initialized;
         private static int s_appliedUrpAssetId;
+        private static int s_appliedControllerUrpId;
         private static int s_droppedUrpAssetId;
+        private static int s_lastScreenPixels;
+        private static float s_nextResolutionCheck;
+        private static float s_nextRecheckAfterController;
+        private static bool s_didDelayedRecheck;
+        private static float s_effectiveBaseRenderScale = 0.85f;
+        private static bool s_pipelineHooked;
+
+        // CPU 渲染优化项快照（退出 Play / 应用退出时精确还原，不写盘）
+        private static bool s_savedLodBiasValid;
+        private static float s_savedLodBias;
+        private static bool s_savedRealtimeProbesValid;
+        private static bool s_savedRealtimeProbes;
+        private static bool s_savedBigWorldLodValid;
+        private static float s_savedBigWorldLodScale;
+        private static int s_appliedBigWorldSceneHash;
+        private static readonly Dictionary<int, float> s_savedCameraFarClip = new Dictionary<int, float>(4);
+        private static readonly HashSet<int> s_grassScaledFeatures = new HashSet<int>();
 
         public static IReadOnlyList<string> Report => s_report;
         public static IReadOnlyList<string> Dropped => s_dropped;
+        public static float EffectiveBaseRenderScale => s_effectiveBaseRenderScale;
+        public static event Action OnProfileApplied;
 
         // ── 入口 ─────────────────────────────────────────────────────────────
 
@@ -61,9 +84,36 @@ namespace Performance.MacGPU
             if (!s_initialized)
                 BuildTable(cfg);
 
+            EnsurePipelineHook();
             EnsureDroppedForCurrentAsset(cfg);
             EnsureInitialProfileApplied(cfg);
+            ApplyBigWorldCpuBudget(cfg);
             ApplyCameraSettings(cfg);
+        }
+
+        private static void EnsurePipelineHook()
+        {
+            if (s_pipelineHooked)
+                return;
+            s_pipelineHooked = true;
+            RenderPipelineManager.activeRenderPipelineCreated += OnActiveRenderPipelineCreated;
+        }
+
+        private static void OnActiveRenderPipelineCreated()
+        {
+            // 管线新建/切换时允许重新应用封顶与控制器钳制
+            s_appliedUrpAssetId = 0;
+            s_appliedControllerUrpId = 0;
+            s_droppedUrpAssetId = 0;
+            s_didDelayedRecheck = false;
+        }
+
+        /// <summary>切图或进入大世界时调用，允许在游戏画质逻辑刷完后再补做一次封顶核验。</summary>
+        public static void NotifySceneChanged()
+        {
+            s_appliedControllerUrpId = 0;
+            s_didDelayedRecheck = false;
+            s_nextRecheckAfterController = Time.unscaledTime + 1.5f;
         }
 
         /// <summary>
@@ -92,8 +142,66 @@ namespace Performance.MacGPU
 
             EnsureDroppedForCurrentAsset(cfg);
             EnsureInitialProfileApplied(cfg);
+            EnsureControllerClamped(cfg, now);
+            ApplyBigWorldCpuBudget(cfg);
+            if (now >= s_nextResolutionCheck)
+            {
+                s_nextResolutionCheck = now + 2f;
+                CheckResolutionChange(cfg);
+            }
             // 相机是运行时建的，必须每帧兜（写同一个值和"已相同"判断都是无开销的）
             ApplyCameraSettings(cfg);
+        }
+
+        /// <summary>
+        /// 按当前渲染目标像素数与 targetMaxRenderPixels 计算 Mac 有效渲染比例上限。
+        /// 在 Retina 2×（例如 2880×1620 / 3456×2234）下自动将渲染像素压回 1080p 预算内，走 FSR 上采样。
+        /// </summary>
+        public static float ComputeEffectiveRenderScale(MacGPUConfig cfg)
+        {
+            if (cfg == null)
+                return 0.85f;
+            float baseScale = Mathf.Clamp(cfg.renderScale, 0.5f, 1f);
+            float floor = Mathf.Clamp(cfg.renderScaleFloor, 0.4f, baseScale);
+            if (cfg.targetMaxRenderPixels <= 0)
+                return baseScale;
+
+            int pixels = Mathf.Max(1, Screen.width) * Mathf.Max(1, Screen.height);
+            if (pixels <= cfg.targetMaxRenderPixels)
+                return baseScale;
+
+            float budgetScale = Mathf.Sqrt((float)cfg.targetMaxRenderPixels / pixels);
+            // 保留两位小数避免浮点抖动导致频繁重建 RT
+            budgetScale = Mathf.Floor(budgetScale * 100f) / 100f;
+            return Mathf.Clamp(Mathf.Min(baseScale, budgetScale), floor, 1f);
+        }
+
+        private static void CheckResolutionChange(MacGPUConfig cfg)
+        {
+            if (cfg.targetMaxRenderPixels <= 0)
+                return;
+            int pixels = Mathf.Max(1, Screen.width) * Mathf.Max(1, Screen.height);
+            if (s_lastScreenPixels <= 0)
+            {
+                s_lastScreenPixels = pixels;
+                return;
+            }
+            float ratio = (float)pixels / s_lastScreenPixels;
+            if (ratio > 0.85f && ratio < 1.18f)
+                return;
+
+            s_lastScreenPixels = pixels;
+            float next = ComputeEffectiveRenderScale(cfg);
+            s_effectiveBaseRenderScale = next;
+            var asset = UniversalRenderPipeline.asset;
+            if (asset != null && asset.renderScale > next + 0.02f)
+            {
+                float old = asset.renderScale;
+                asset.renderScale = next;
+                EnsureFsrUpscalingIfScaled(asset, GraphicsSettingsController.Ins, next);
+                if (cfg.verboseLog)
+                    Log($"分辨率变化（{Screen.width}×{Screen.height}）：RenderScale {old:F2} -> {next:F2}");
+            }
         }
 
         private static bool HasSavedF2Prefs()
@@ -112,6 +220,19 @@ namespace Performance.MacGPU
             s_droppedUrpAssetId = id;
             DropFeature("GPU Particle", cfg);
             DropFeature("ParticleCloud", cfg);
+            if (cfg.maxGIQuality <= 0)
+                DropFeature("ScreenSpaceGlobalIllumination", cfg);
+            if (cfg.disableRedundantAoOnMac)
+                DropFeature("HorizonBasedAmbientOcclusion", cfg);
+            if (cfg.disablePlanarReflectionOnMac)
+                DropFeature("SsprRendererFeature", cfg);
+            if (cfg.disableHeavySecondaryPassesOnMac)
+            {
+                DropFeature("WindSimulationRendererFeature", cfg);
+                DropFeature("SceneInteractionRendererFeature", cfg);
+                DropFeature("CloudShadowRendererFeature", cfg);
+                DropFeature("ProjectedCloudShadowsRendererFeature", cfg);
+            }
         }
 
         private static void EnsureInitialProfileApplied(MacGPUConfig cfg)
@@ -124,19 +245,133 @@ namespace Performance.MacGPU
             if (id == s_appliedUrpAssetId)
                 return;
             s_appliedUrpAssetId = id;
+            s_lastScreenPixels = Mathf.Max(1, Screen.width) * Mathf.Max(1, Screen.height);
+            s_effectiveBaseRenderScale = ComputeEffectiveRenderScale(cfg);
 
-            if (HasSavedF2Prefs())
+            if (HasSavedF2Prefs() && !cfg.enforceMacCeilingsOverSavedPrefs)
             {
                 SanitizeUnsupportedPipelineSettings(GraphicsSettingsController.Ins);
                 if (cfg.verboseLog)
                     Log("检测到已有 F2 画质存档，跳过 Mac 初始画质覆盖");
+                OnProfileApplied?.Invoke();
                 return;
             }
 
             ApplyCeilings(cfg);
             ApplyUrpAsset(cfg);
             ApplyFramePacing(cfg);
-            SyncInitialProfileToController(cfg);
+            EnsureDroppedForCurrentAsset(cfg);
+
+            // 若此时 GraphicsSettingsController.Ins 已就绪，立刻同步/钳制；
+            // 否则留给 EnsureControllerClamped 在 AppMain.StartUp 初始化控制器后立即补跑（不再提前锁死）。
+            if (GraphicsSettingsController.Ins != null)
+            {
+                s_appliedControllerUrpId = id;
+                s_nextRecheckAfterController = Time.unscaledTime + 2.5f;
+                ApplyControllerCeilings(cfg);
+            }
+            OnProfileApplied?.Invoke();
+        }
+
+        private static void EnsureControllerClamped(MacGPUConfig cfg, float now)
+        {
+            var asset = UniversalRenderPipeline.asset;
+            var ctrl = GraphicsSettingsController.Ins;
+            if (asset == null || ctrl == null)
+                return;
+            if (HasSavedF2Prefs() && !cfg.enforceMacCeilingsOverSavedPrefs)
+                return;
+
+            int id = asset.GetInstanceID();
+            if (s_appliedControllerUrpId != id)
+            {
+                s_appliedControllerUrpId = id;
+                s_nextRecheckAfterController = now + 2.5f;
+                s_didDelayedRecheck = false;
+                ApplyControllerCeilings(cfg);
+                OnProfileApplied?.Invoke();
+                return;
+            }
+
+            // 游戏初始化/登录进图后可能再写一次画质，2.5s 后补核一次（仅一次，后续不与用户手动 F2 打架）
+            if (!s_didDelayedRecheck && s_nextRecheckAfterController > 0f && now >= s_nextRecheckAfterController)
+            {
+                s_didDelayedRecheck = true;
+                ApplyControllerCeilings(cfg);
+                OnProfileApplied?.Invoke();
+            }
+        }
+
+        private static void ApplyControllerCeilings(MacGPUConfig cfg)
+        {
+            if (HasSavedF2Prefs())
+            {
+                ClampSavedProfileToController(cfg);
+                if (cfg.verboseLog)
+                    Log("已按 Mac 封顶档位压低 F2 控制器超限项（低于上限的项保持不变）");
+            }
+            else
+            {
+                SyncInitialProfileToController(cfg);
+            }
+            // 控制器写入可能会重新打开 SSGI/平面反射/阴影或重置 URP 字段，立即复压一次
+            ApplyCeilings(cfg);
+            ApplyUrpAsset(cfg);
+            s_droppedUrpAssetId = 0;
+            EnsureDroppedForCurrentAsset(cfg);
+        }
+
+        private static void ClampControllerQuality(GraphicsSettingsController ctrl, QualityId id, float maxVal)
+        {
+            if (ctrl == null)
+                return;
+            float cur = ctrl.GetValue(id);
+            if (cur > maxVal)
+                ctrl.SetValue(id, maxVal, out _);
+        }
+
+        private static void ClampSavedProfileToController(MacGPUConfig cfg)
+        {
+            var ctrl = GraphicsSettingsController.Ins;
+            if (ctrl == null || cfg == null)
+                return;
+
+            try
+            {
+                float targetScale = s_effectiveBaseRenderScale;
+                ctrl.SetValue(QualityId.RenderScaleAuto, 0f, out _);
+                ClampControllerQuality(ctrl, QualityId.RenderScale, targetScale);
+                ClampControllerQuality(ctrl, QualityId.Gi, Mathf.Clamp(cfg.maxGIQuality, 0, 3));
+                int refl = Mathf.Clamp(cfg.maxReflectionQuality, 0, 3);
+                ClampControllerQuality(ctrl, QualityId.Ssr, refl);
+                ClampControllerQuality(ctrl, QualityId.Sspr, cfg.disablePlanarReflectionOnMac ? 0 : refl);
+                ClampControllerQuality(ctrl, QualityId.Cloud, Mathf.Clamp(cfg.maxCloudQuality, 0, 3));
+                ClampControllerQuality(ctrl, QualityId.DepthOfField, Mathf.Clamp(cfg.maxPostProcessingQuality, 0, 4));
+                int shadow = Mathf.Clamp(cfg.maxShadowQuality, 0, 4);
+                ClampControllerQuality(ctrl, QualityId.PerObjectShadow, shadow);
+                ClampControllerQuality(ctrl, QualityId.ContactShadow, shadow);
+                ClampControllerQuality(ctrl, QualityId.MainLightShadow, shadow);
+                ClampControllerQuality(ctrl, QualityId.PunctualLightShadow, shadow);
+                ClampControllerQuality(ctrl, QualityId.AmbientOcclusion, Mathf.Clamp(cfg.maxAmbientOcclusionQuality, 0, 3));
+                ClampControllerQuality(ctrl, QualityId.Fog, Mathf.Clamp(cfg.maxFogQuality, 0, 3));
+                ClampControllerQuality(ctrl, QualityId.AntiAliasing, Mathf.Clamp(cfg.maxAntiAliasingQuality, 0, 3));
+                ClampControllerQuality(ctrl, QualityId.VegetationWindQuality, Mathf.Clamp(cfg.maxWorldWindQuality, 0, 4));
+                if (!Application.isEditor)
+                {
+                    ctrl.SetValue(QualityId.VSync, cfg.enableVSync ? 1f : 0f, out _);
+                    if (cfg.targetFrameRate == 60)
+                        ctrl.SetValue(QualityId.FrameRate, 1f, out _);
+                }
+
+                SanitizeUnsupportedPipelineSettings(ctrl);
+                // 控制器写入可能重设 URP 阴影/缩放参数，最后按 Mac 预算兜底一次
+                ApplyUrpAsset(cfg);
+                ApplyFramePacing(cfg);
+            }
+            catch (Exception e)
+            {
+                LogOnce($"按 Mac 封顶压低 F2 存档失败：{e.Message}");
+            }
         }
 
         private static void SyncInitialProfileToController(MacGPUConfig cfg)
@@ -148,11 +383,11 @@ namespace Performance.MacGPU
             try
             {
                 ctrl.SetValue(QualityId.RenderScaleAuto, 0f, out _);
-                ctrl.SetValue(QualityId.RenderScale, Mathf.Clamp(cfg.renderScale, 0.5f, 1f), out _);
+                ctrl.SetValue(QualityId.RenderScale, s_effectiveBaseRenderScale, out _);
                 ctrl.SetValue(QualityId.Gi, Mathf.Clamp(cfg.maxGIQuality, 0, 3), out _);
                 int refl = Mathf.Clamp(cfg.maxReflectionQuality, 0, 3);
                 ctrl.SetValue(QualityId.Ssr, refl, out _);
-                ctrl.SetValue(QualityId.Sspr, refl, out _);
+                ctrl.SetValue(QualityId.Sspr, cfg.disablePlanarReflectionOnMac ? 0 : refl, out _);
                 ctrl.SetValue(QualityId.Cloud, Mathf.Clamp(cfg.maxCloudQuality, 0, 3), out _);
                 ctrl.SetValue(QualityId.DepthOfField, Mathf.Clamp(cfg.maxPostProcessingQuality, 0, 4), out _);
                 int shadow = Mathf.Clamp(cfg.maxShadowQuality, 0, 4);
@@ -163,12 +398,17 @@ namespace Performance.MacGPU
                 ctrl.SetValue(QualityId.AmbientOcclusion, Mathf.Clamp(cfg.maxAmbientOcclusionQuality, 0, 3), out _);
                 ctrl.SetValue(QualityId.Fog, Mathf.Clamp(cfg.maxFogQuality, 0, 3), out _);
                 ctrl.SetValue(QualityId.AntiAliasing, Mathf.Clamp(cfg.maxAntiAliasingQuality, 0, 3), out _);
-                ctrl.SetValue(QualityId.VSync, cfg.enableVSync ? 1f : 0f, out _);
-                if (cfg.targetFrameRate == 60)
-                    ctrl.SetValue(QualityId.FrameRate, 1f, out _);
+                ctrl.SetValue(QualityId.VegetationWindQuality, Mathf.Clamp(cfg.maxWorldWindQuality, 0, 4), out _);
+                if (!Application.isEditor)
+                {
+                    ctrl.SetValue(QualityId.VSync, cfg.enableVSync ? 1f : 0f, out _);
+                    if (cfg.targetFrameRate == 60)
+                        ctrl.SetValue(QualityId.FrameRate, 1f, out _);
+                }
 
                 SanitizeUnsupportedPipelineSettings(ctrl);
-                // FrameRate 写入可能会重置 vSyncCount；按 Mac 帧率策略恢复一次
+                // FrameRate / 档位写入可能会重置 URP 字段或 vSyncCount；按 Mac 策略兜底一次
+                ApplyUrpAsset(cfg);
                 ApplyFramePacing(cfg);
             }
             catch (Exception e)
@@ -230,6 +470,11 @@ namespace Performance.MacGPU
         /// <summary>退出 Play 时把抓到的原档位写回去，避免污染编辑器里资产的内存态。</summary>
         public static void Restore()
         {
+            if (s_pipelineHooked)
+            {
+                RenderPipelineManager.activeRenderPipelineCreated -= OnActiveRenderPipelineCreated;
+                s_pipelineHooked = false;
+            }
             for (int i = 0; i < s_ceilings.Count; i++)
             {
                 var c = s_ceilings[i];
@@ -237,13 +482,63 @@ namespace Performance.MacGPU
                     continue;
                 try { c.Apply(c.Original); } catch { }
             }
+            RestoreCpuBudgets();
             s_ceilings.Clear();
             s_camerasDone.Clear();
             s_report.Clear();
             s_dropped.Clear();
+            s_grassScaledFeatures.Clear();
             s_initialized = false;
             s_appliedUrpAssetId = 0;
+            s_appliedControllerUrpId = 0;
             s_droppedUrpAssetId = 0;
+            s_lastScreenPixels = 0;
+            s_nextResolutionCheck = 0f;
+            s_nextRecheckAfterController = 0f;
+            s_didDelayedRecheck = false;
+            s_effectiveBaseRenderScale = 0.85f;
+        }
+
+        private static void RestoreCpuBudgets()
+        {
+            if (s_savedLodBiasValid)
+            {
+                s_savedLodBiasValid = false;
+                try { QualitySettings.lodBias = s_savedLodBias; } catch { }
+            }
+            if (s_savedRealtimeProbesValid)
+            {
+                s_savedRealtimeProbesValid = false;
+                try { QualitySettings.realtimeReflectionProbes = s_savedRealtimeProbes; } catch { }
+            }
+            if (s_savedBigWorldLodValid)
+            {
+                s_savedBigWorldLodValid = false;
+                try
+                {
+                    LODManager.LODDisScale = s_savedBigWorldLodScale;
+                    var sc = EcoEngine.BigWorld.SceneManager.GetActiveScene();
+                    if (sc != null)
+                        sc.ResetState();
+                }
+                catch { }
+            }
+            s_appliedBigWorldSceneHash = 0;
+            if (s_savedCameraFarClip.Count > 0)
+            {
+                try
+                {
+                    var cams = Camera.allCameras;
+                    for (int i = 0; i < cams.Length; i++)
+                    {
+                        var cam = cams[i];
+                        if (cam != null && s_savedCameraFarClip.TryGetValue(cam.GetInstanceID(), out float origFar))
+                            cam.farClipPlane = origFar;
+                    }
+                }
+                catch { }
+                s_savedCameraFarClip.Clear();
+            }
         }
 
         // ── 建表 ─────────────────────────────────────────────────────────────
@@ -258,12 +553,24 @@ namespace Performance.MacGPU
             AddCeiling("Fog(Environments)", cfg.maxFogQuality, typeof(EnvironmentsRendererFeature));
             AddCeiling("TAA", cfg.maxAntiAliasingQuality, typeof(TemporalAntialiasingRendererFeature));
             AddCeiling("ContactShadows", cfg.maxShadowQuality, typeof(ContactShadowsRenderFeature));
+            AddCeiling("WorldWindField", cfg.maxWorldWindQuality, typeof(WorldWindFieldRendererFeature));
 
-            // 红线允许放弃的部分：只丢粒子类 feature（GPU 粒子 / 粒子云）。
-            // 它们既是 compute 重载，又是 Metal 上 per-material StructuredBuffer 最容易漏绑的一类
-            // （_MPA* / _DrawMatrixRows* / _DrawPositions）。
+            // 红线允许放弃的部分：粒子类 compute feature + 重复/高开销修饰 Pass
             DropFeature("GPU Particle", cfg);
             DropFeature("ParticleCloud", cfg);
+            if (cfg.maxGIQuality <= 0)
+                DropFeature("ScreenSpaceGlobalIllumination", cfg);
+            if (cfg.disableRedundantAoOnMac)
+                DropFeature("HorizonBasedAmbientOcclusion", cfg);
+            if (cfg.disablePlanarReflectionOnMac)
+                DropFeature("SsprRendererFeature", cfg);
+            if (cfg.disableHeavySecondaryPassesOnMac)
+            {
+                DropFeature("WindSimulationRendererFeature", cfg);
+                DropFeature("SceneInteractionRendererFeature", cfg);
+                DropFeature("CloudShadowRendererFeature", cfg);
+                DropFeature("ProjectedCloudShadowsRendererFeature", cfg);
+            }
 
             s_initialized = true;
         }
@@ -298,46 +605,28 @@ namespace Performance.MacGPU
         }
 
         /// <summary>
-        /// 找第一个该基类的具体实现。
-        /// 引擎的 UniversalRenderPipeline.GetRendererFeature&lt;T&gt; 是公开泛型（内部用 IsSubclassOf 匹配），
-        /// 这里用反射调它，避免为每种基类写一份泛型样板。
+        /// 直接从当前 URP Asset 的 m_RendererDataList 遍历匹配所有该基类（含 CodeBridge 子类）的 Feature。
+        /// 旧版反射查 UniversalRenderPipeline.GetRendererFeature 在 EcoEngine.Runtime 中不存在（实际为 TryGetRendererFeature），
+        /// 导致全部 9 个画质封顶从未生效；直接遍历 m_RendererDataList 零版本脆弱性且覆盖全部 RendererData。
         /// </summary>
-        private static ScriptableRendererFeature FindFeatureByBaseType(Type baseType)
-        {
-            try
-            {
-                if (s_getFeatureMethod == null)
-                {
-                    foreach (var m in typeof(UniversalRenderPipeline).GetMethods(
-                                 System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static))
-                    {
-                        if (m.Name == "GetRendererFeature" && m.IsGenericMethodDefinition)
-                        {
-                            s_getFeatureMethod = m;
-                            break;
-                        }
-                    }
-                    if (s_getFeatureMethod == null)
-                        return null;
-                }
-                var generic = s_getFeatureMethod.MakeGenericMethod(baseType);
-                return generic.Invoke(null, null) as ScriptableRendererFeature;
-            }
-            catch (Exception e)
-            {
-                LogOnce($"GetRendererFeature<{baseType.Name}> 失败：{e.Message}");
-                return null;
-            }
-        }
-
-        private static System.Reflection.MethodInfo s_getFeatureMethod;
-
         private static bool ApplyQualityToFirstFeatureOfType(Type baseType, string name, int quality)
         {
-            var feature = FindFeatureByBaseType(baseType);
-            if (feature == null)
+            var all = GetAllRendererFeatures();
+            if (all == null || all.Count == 0)
                 return false;
-            return ApplyQuality(feature, quality);
+
+            bool anyApplied = false;
+            for (int i = 0; i < all.Count; i++)
+            {
+                var f = all[i];
+                if (f == null)
+                    continue;
+                if (!baseType.IsInstanceOfType(f))
+                    continue;
+                if (ApplyQuality(f, quality))
+                    anyApplied = true;
+            }
+            return anyApplied;
         }
 
         private static bool ApplyQuality(ScriptableRendererFeature feature, int quality)
@@ -345,7 +634,7 @@ namespace Performance.MacGPU
             try
             {
                 var method = feature.GetType().GetMethod("ApplyQualityLevel",
-                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 if (method == null)
                     return false;
                 var ps = method.GetParameters();
@@ -363,6 +652,43 @@ namespace Performance.MacGPU
 
         // ── URP Asset ────────────────────────────────────────────────────────
 
+        private static void EnsureFsrUpscalingIfScaled(UniversalRenderPipelineAsset asset, GraphicsSettingsController ctrl, float scale)
+        {
+            if (asset == null || scale >= 0.99f)
+                return;
+            if (!FSRUtils.IsSupported())
+                return;
+            if (asset.upscalingFilter != UpscalingFilterSelection.FSR)
+            {
+                ctrl?.SetValue(QualityId.Upscaling, (int)UpscalingFilterSelection.FSR, out _);
+                if (asset.upscalingFilter != UpscalingFilterSelection.FSR)
+                    asset.upscalingFilter = UpscalingFilterSelection.FSR;
+            }
+        }
+
+        private static void TrySetEnumPropertyByInt(object target, string propName, int enumValue, string reportTag)
+        {
+            if (target == null)
+                return;
+            try
+            {
+                var prop = target.GetType().GetProperty(propName,
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                if (prop == null || !prop.CanWrite)
+                    return;
+                object boxed = prop.PropertyType.IsEnum
+                    ? Enum.ToObject(prop.PropertyType, enumValue)
+                    : Convert.ChangeType(enumValue, prop.PropertyType);
+                object cur = prop.CanRead ? prop.GetValue(target) : null;
+                if (cur != null && cur.Equals(boxed))
+                    return;
+                prop.SetValue(target, boxed);
+                if (!string.IsNullOrEmpty(reportTag) && !s_report.Contains(reportTag))
+                    s_report.Add(reportTag);
+            }
+            catch (Exception e) { LogOnce($"设置 {propName} 失败：{e.Message}"); }
+        }
+
         private static void ApplyUrpAsset(MacGPUConfig cfg)
         {
             var asset = UniversalRenderPipeline.asset;
@@ -371,37 +697,293 @@ namespace Performance.MacGPU
 
             try
             {
-                float scale = Mathf.Clamp(cfg.renderScale, 0.5f, 1f);
-                if (!Mathf.Approximately(asset.renderScale, scale))
+                float scale = s_effectiveBaseRenderScale > 0.1f
+                    ? s_effectiveBaseRenderScale
+                    : ComputeEffectiveRenderScale(cfg);
+                if (asset.renderScale > scale + 0.001f || !HasSavedF2Prefs())
                 {
-                    float old = asset.renderScale;
-                    asset.renderScale = scale;
-                    if (cfg.verboseLog)
-                        Log($"RenderScale {old:F2} -> {scale:F2}（上采样走项目 FSR 滤波）");
-                    s_report.Add($"RenderScale={scale:F2}");
+                    float target = Mathf.Min(asset.renderScale, scale);
+                    if (!HasSavedF2Prefs())
+                        target = scale;
+                    if (!Mathf.Approximately(asset.renderScale, target))
+                    {
+                        float old = asset.renderScale;
+                        asset.renderScale = target;
+                        if (cfg.verboseLog)
+                            Log($"RenderScale {old:F2} -> {target:F2}（屏幕 {Screen.width}×{Screen.height}，上采样走 FSR）");
+                    }
+                    string rsTag = $"RenderScale={asset.renderScale:F2} ({Screen.width}x{Screen.height})";
+                    if (!s_report.Contains(rsTag))
+                        s_report.Add(rsTag);
                 }
+                EnsureFsrUpscalingIfScaled(asset, GraphicsSettingsController.Ins, asset.renderScale);
             }
             catch (Exception e) { LogOnce($"RenderScale 写入失败：{e.Message}"); }
 
+            if (cfg.optimizeMetalStoreActions)
+            {
+                // StoreActionsOptimization.Discard = 1（Apple Silicon TBDR 瓦片内存带宽优化）
+                TrySetEnumPropertyByInt(asset, "storeActionsOptimization", 1, "StoreActions=Discard");
+            }
+
             try
             {
-                // 每对象阴影分辨率跟阴影档位走（v1 也动过这个字段，走的是同一套 API）
+                int shadow = Mathf.Clamp(cfg.maxShadowQuality, 0, 4);
                 int[] presets = { 0, 128, 256, 256, 256 };
-                int res = presets[Mathf.Clamp(cfg.maxShadowQuality, 0, 4)];
-                if (asset.perObjectShadowResolution != res)
+                int res = presets[shadow];
+                if (asset.perObjectShadowResolution > res)
                     asset.perObjectShadowResolution = res;
+
+                if (shadow <= 1)
+                {
+                    // 压缩角色阴影图集（4096×2 -> 2048×1）与阴影覆盖距离，大幅降低 Metal 阴影 pass 带宽
+                    if (asset.perObjectShadowAtlasMaxSize > 2048)
+                        asset.perObjectShadowAtlasMaxSize = 2048;
+                    if (asset.perObjectShadowAtlasMaxPages > 1)
+                        asset.perObjectShadowAtlasMaxPages = 1;
+                    if (asset.perObjectMaxDistance > 28f)
+                        asset.perObjectMaxDistance = 28f;
+                    // SoftShadowQuality.Low = 1（相比 High=3 的大核 PCF 显著省片元算力）
+                    TrySetEnumPropertyByInt(asset, "softShadowQuality", 1, "SoftShadow=Low");
+                }
+
+                if (cfg.enableCpuRenderBudgetOnMac)
+                {
+                    // ── CPU 渲染大头：阴影投射体剔除 + 远光剔除（参照 DevRenderModeApplier 实测结论）──
+                    TryCapIntField(asset, "m_ClipmapMaxPollingCascadeCount", Mathf.Clamp(cfg.clipmapMaxPollingCascades, 1, 3), "ClipmapPoll");
+                    TryFloorIntField(asset, "m_ClipmapIntervalFrames", Mathf.Clamp(cfg.clipmapIntervalFrames, 1, 4), "ClipmapInterval");
+                    TryCapFloatPropertyOrField(asset, "clipmapCascadeMaxDistance", "m_ClipmapCascadeMaxDistance", Mathf.Clamp(cfg.clipmapMaxDistance, 80f, 512f));
+                    if (cfg.disableAdditionalLightShadowsOnMac)
+                        TrySetBoolField(asset, "m_AdditionalLightShadowsSupported", false, "AddLightShadow=Off");
+
+                    float pCull = Mathf.Clamp(cfg.punctualCullDistanceCap, 40f, 500f);
+                    if (asset.punctualCullDistance <= 0f || asset.punctualCullDistance > pCull)
+                        asset.punctualCullDistance = pCull;
+                    if (asset.punctualCullShadowDistance <= 0f || asset.punctualCullShadowDistance > 40f)
+                        asset.punctualCullShadowDistance = 40f;
+
+                    // 全局 LOD 偏置与实时反射探针（退出时在 RestoreCpuBudgets 还原）
+                    if (cfg.lodBiasScaleFactor > 0.1f && cfg.lodBiasScaleFactor < 0.99f)
+                    {
+                        if (!s_savedLodBiasValid)
+                        {
+                            s_savedLodBias = QualitySettings.lodBias;
+                            s_savedLodBiasValid = true;
+                        }
+                        float targetBias = Mathf.Max(0.4f, s_savedLodBias * cfg.lodBiasScaleFactor);
+                        if (!Mathf.Approximately(QualitySettings.lodBias, targetBias))
+                        {
+                            QualitySettings.lodBias = targetBias;
+                            AddReportOnce($"lodBias={targetBias:F2}");
+                        }
+                    }
+                    if (!s_savedRealtimeProbesValid)
+                    {
+                        s_savedRealtimeProbes = QualitySettings.realtimeReflectionProbes;
+                        s_savedRealtimeProbesValid = true;
+                    }
+                    if (QualitySettings.realtimeReflectionProbes)
+                    {
+                        QualitySettings.realtimeReflectionProbes = false;
+                        AddReportOnce("RealtimeProbes=Off");
+                    }
+
+                    // 压缩草绘制距离（直接改 GPUBatcherRendererFeature.m_GrassDisScale，只触发一次 ResetState，避免每帧重算）
+                    if (cfg.grassDistanceScaleFactor > 0.1f && cfg.grassDistanceScaleFactor < 0.99f)
+                        ApplyGrassDistanceScale(cfg.grassDistanceScaleFactor);
+                }
+                else if (shadow <= 1)
+                {
+                    TryCapFloatPropertyOrField(asset, "clipmapCascadeMaxDistance", "m_ClipmapCascadeMaxDistance", 256f);
+                    if (asset.punctualCullShadowDistance > 64f)
+                        asset.punctualCullShadowDistance = 64f;
+                }
             }
-            catch (Exception e) { LogOnce($"perObjectShadowResolution 写入失败：{e.Message}"); }
+            catch (Exception e) { LogOnce($"阴影/CPU预算写入失败：{e.Message}"); }
+        }
+
+        private static void AddReportOnce(string entry)
+        {
+            if (!string.IsNullOrEmpty(entry) && !s_report.Contains(entry))
+                s_report.Add(entry);
+        }
+
+        private static void TryCapIntField(object target, string fieldName, int cap, string reportPrefix)
+        {
+            if (target == null) return;
+            try
+            {
+                const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                var field = FindFieldInHierarchy(target.GetType(), fieldName, flags);
+                if (field != null && field.FieldType == typeof(int))
+                {
+                    int cur = (int)field.GetValue(target);
+                    if (cur > cap)
+                    {
+                        field.SetValue(target, cap);
+                        AddReportOnce($"{reportPrefix}={cur}->{cap}");
+                    }
+                }
+            }
+            catch (Exception e) { LogOnce($"设置 {fieldName} 失败：{e.Message}"); }
+        }
+
+        private static void TryFloorIntField(object target, string fieldName, int floorVal, string reportPrefix)
+        {
+            if (target == null) return;
+            try
+            {
+                const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                var field = FindFieldInHierarchy(target.GetType(), fieldName, flags);
+                if (field != null && field.FieldType == typeof(int))
+                {
+                    int cur = (int)field.GetValue(target);
+                    if (cur < floorVal)
+                    {
+                        field.SetValue(target, floorVal);
+                        AddReportOnce($"{reportPrefix}={cur}->{floorVal}");
+                    }
+                }
+            }
+            catch (Exception e) { LogOnce($"设置 {fieldName} 失败：{e.Message}"); }
+        }
+
+        private static void TrySetBoolField(object target, string fieldName, bool value, string reportTag)
+        {
+            if (target == null) return;
+            try
+            {
+                const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                var field = FindFieldInHierarchy(target.GetType(), fieldName, flags);
+                if (field != null && field.FieldType == typeof(bool))
+                {
+                    bool cur = (bool)field.GetValue(target);
+                    if (cur != value)
+                    {
+                        field.SetValue(target, value);
+                        AddReportOnce(reportTag);
+                    }
+                }
+            }
+            catch (Exception e) { LogOnce($"设置 {fieldName} 失败：{e.Message}"); }
+        }
+
+        private static void ApplyGrassDistanceScale(float factor)
+        {
+            var all = GetAllRendererFeatures();
+            if (all == null) return;
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            for (int i = 0; i < all.Count; i++)
+            {
+                var f = all[i];
+                if (f == null || !s_grassScaledFeatures.Add(f.GetInstanceID()))
+                    continue;
+                if (f.GetType().Name.IndexOf("GPUBatcher", StringComparison.OrdinalIgnoreCase) < 0)
+                    continue;
+                var field = FindFieldInHierarchy(f.GetType(), "m_GrassDisScale", flags);
+                if (field != null && field.FieldType == typeof(float))
+                {
+                    float cur = (float)field.GetValue(f);
+                    if (cur > 0.05f)
+                    {
+                        float next = Mathf.Max(0.25f, cur * factor);
+                        field.SetValue(f, next);
+                        AddReportOnce($"GrassDisScale={cur:F2}->{next:F2}");
+                    }
+                }
+            }
+        }
+
+        private static FieldInfo FindFieldInHierarchy(Type t, string name, BindingFlags flags)
+        {
+            while (t != null)
+            {
+                var f = t.GetField(name, flags | BindingFlags.DeclaredOnly);
+                if (f != null) return f;
+                t = t.BaseType;
+            }
+            return null;
+        }
+
+        private static void ApplyBigWorldCpuBudget(MacGPUConfig cfg)
+        {
+            if (cfg == null || !cfg.enableCpuRenderBudgetOnMac)
+                return;
+            if (cfg.bigWorldLodDisScaleFactor <= 0.1f || cfg.bigWorldLodDisScaleFactor >= 0.99f)
+                return;
+            try
+            {
+                var scene = EcoEngine.BigWorld.SceneManager.GetActiveScene();
+                if (scene == null)
+                    return;
+                int hash = scene.GetHashCode();
+                if (hash == s_appliedBigWorldSceneHash)
+                    return;
+                s_appliedBigWorldSceneHash = hash;
+
+                if (!s_savedBigWorldLodValid)
+                {
+                    s_savedBigWorldLodScale = LODManager.LODDisScale;
+                    s_savedBigWorldLodValid = true;
+                }
+                float target = Mathf.Max(0.4f, s_savedBigWorldLodScale * cfg.bigWorldLodDisScaleFactor);
+                if (!Mathf.Approximately(LODManager.LODDisScale, target))
+                {
+                    LODManager.LODDisScale = target;
+                    scene.ResetState();
+                    AddReportOnce($"BigWorldLOD={s_savedBigWorldLodScale:F2}->{target:F2}");
+                    if (cfg.verboseLog)
+                        Log($"大世界 LOD 距离缩放：{s_savedBigWorldLodScale:F2} -> {target:F2}（仅重置一次）");
+                }
+            }
+            catch (Exception e) { LogOnce($"大世界 LOD 优化跳过：{e.Message}"); }
+        }
+
+        private static void TryCapFloatPropertyOrField(object target, string propName, string fieldName, float cap)
+        {
+            if (target == null)
+                return;
+            try
+            {
+                const System.Reflection.BindingFlags flags =
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                var prop = target.GetType().GetProperty(propName, flags);
+                if (prop != null && prop.CanRead && prop.CanWrite && prop.PropertyType == typeof(float))
+                {
+                    float cur = (float)prop.GetValue(target);
+                    if (cur > cap)
+                        prop.SetValue(target, cap);
+                    return;
+                }
+                var field = FindFieldInHierarchy(target.GetType(), fieldName, flags);
+                if (field != null && field.FieldType == typeof(float))
+                {
+                    float cur = (float)field.GetValue(target);
+                    if (cur > cap)
+                    {
+                        field.SetValue(target, cap);
+                        AddReportOnce($"{propName}={cur:F0}->{cap:F0}");
+                    }
+                }
+            }
+            catch (Exception e) { LogOnce($"设置 {propName} 失败：{e.Message}"); }
         }
 
         // ── 相机 ─────────────────────────────────────────────────────────────
 
         private static void ApplyCameraSettings(MacGPUConfig cfg)
         {
-            var cameras = Camera.allCameras;
-            for (int i = 0; i < cameras.Length; i++)
+            int count = Camera.allCamerasCount;
+            if (count <= 0)
+                return;
+            if (s_cameraBuf.Length < count)
+                s_cameraBuf = new Camera[Mathf.Max(count, s_cameraBuf.Length * 2)];
+            int fetched = Camera.GetAllCameras(s_cameraBuf);
+            var mainCam = Camera.main;
+            for (int i = 0; i < fetched; i++)
             {
-                var cam = cameras[i];
+                var cam = s_cameraBuf[i];
+                s_cameraBuf[i] = null;
                 if (cam == null)
                     continue;
                 var type = cam.cameraType;
@@ -413,8 +995,18 @@ namespace Performance.MacGPU
                 if (cam.allowMSAA != cfg.allowMSAA)
                     cam.allowMSAA = cfg.allowMSAA;
 
+                if (cfg.enableCpuRenderBudgetOnMac && cfg.cameraFarClipCap > 50f
+                    && cam == mainCam && cam.farClipPlane > cfg.cameraFarClipCap)
+                {
+                    int cid = cam.GetInstanceID();
+                    if (!s_savedCameraFarClip.ContainsKey(cid))
+                        s_savedCameraFarClip[cid] = cam.farClipPlane;
+                    cam.farClipPlane = cfg.cameraFarClipCap;
+                    AddReportOnce($"FarClip={cfg.cameraFarClipCap:F0}m");
+                }
+
                 if (s_camerasDone.Add(cam.GetInstanceID()) && cfg.verboseLog)
-                    Log($"相机 {cam.name}: HDR={cfg.allowHDR} MSAA={cfg.allowMSAA}");
+                    Log($"相机 {cam.name}: HDR={cfg.allowHDR} MSAA={cfg.allowMSAA} far={cam.farClipPlane:F0}");
             }
         }
 
@@ -425,30 +1017,38 @@ namespace Performance.MacGPU
             try
             {
                 int target = cfg.targetFrameRate;
-                int refresh = 0;
-                try { refresh = Mathf.RoundToInt((float)Screen.currentResolution.refreshRateRatio.value); }
-                catch { refresh = Screen.currentResolution.refreshRate; }
 
-                if (!cfg.enableVSync)
+                // Editor 下绝不写 QualitySettings.vSyncCount，避免脏改 ProjectSettings/QualitySettings.asset；
+                // Editor 限帧由纯运行时的 Application.targetFrameRate 承担并在退出 Play 时还原。
+                if (!Application.isEditor)
                 {
-                    QualitySettings.vSyncCount = 0;
-                }
-                else if (target > 0 && refresh > 0 && target * 2 == refresh)
-                {
-                    // 120Hz 屏 + 60fps 目标：Metal 支持半刷新率 VSync（vSyncCount=2），
-                    // 这比关 VSync 开限帧更稳（不会出现撕裂，也不会让 GPU 跑满到超时）
-                    QualitySettings.vSyncCount = 2;
-                }
-                else
-                {
-                    QualitySettings.vSyncCount = 1;
+                    int refresh = 0;
+                    try { refresh = Mathf.RoundToInt((float)Screen.currentResolution.refreshRateRatio.value); }
+                    catch { refresh = Screen.currentResolution.refreshRate; }
+
+                    if (!cfg.enableVSync)
+                    {
+                        QualitySettings.vSyncCount = 0;
+                    }
+                    else if (target > 0 && refresh > 0 && target * 2 == refresh)
+                    {
+                        // 120Hz 屏 + 60fps 目标：Metal 支持半刷新率 VSync（vSyncCount=2），
+                        // 这比关 VSync 开限帧更稳（不会出现撕裂，也不会让 GPU 跑满到超时）
+                        QualitySettings.vSyncCount = 2;
+                    }
+                    else
+                    {
+                        QualitySettings.vSyncCount = 1;
+                    }
                 }
 
                 if (target > 0 && Application.targetFrameRate != target)
                     Application.targetFrameRate = target;
 
                 // report 只记一次（Apply/维护会被反复调用，别把同一个值刷几十条）
-                string pace = $"VSync={QualitySettings.vSyncCount} target={target}";
+                string pace = Application.isEditor
+                    ? $"EditorTargetFPS={target}"
+                    : $"VSync={QualitySettings.vSyncCount} target={target}";
                 if (!s_report.Contains(pace))
                     s_report.Add(pace);
             }
@@ -510,13 +1110,27 @@ namespace Performance.MacGPU
                         continue;
                     string t = f.GetType().Name;
                     string n = f.name ?? string.Empty;
-                    if (t.IndexOf(match, StringComparison.OrdinalIgnoreCase) < 0
-                        && n.IndexOf(match, StringComparison.OrdinalIgnoreCase) < 0)
+                    bool matched = t.IndexOf(match, StringComparison.OrdinalIgnoreCase) >= 0
+                        || n.IndexOf(match, StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!matched)
+                    {
+                        for (var bt = f.GetType().BaseType; bt != null && bt != typeof(ScriptableRendererFeature); bt = bt.BaseType)
+                        {
+                            if (bt.Name.IndexOf(match, StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched)
                         continue;
                     f.SetActive(false);
-                    s_dropped.Add(n.Length > 0 ? $"{n} [{t}]" : t);
+                    string label = n.Length > 0 ? $"{n} [{t}]" : t;
+                    if (!s_dropped.Contains(label))
+                        s_dropped.Add(label);
                     if (cfg.verboseLog)
-                        Log($"丢弃 feature（红线允许）：{(n.Length > 0 ? n : t)} [{t}]");
+                        Log($"丢弃 feature（红线允许）：{label}");
                 }
             }
             catch (Exception e) { LogOnce($"丢弃 {match} 失败：{e.Message}"); }

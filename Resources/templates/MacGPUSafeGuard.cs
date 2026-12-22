@@ -68,11 +68,13 @@ namespace Performance.MacGPU
 
         private readonly Queue<float> _frameTimes = new Queue<float>(120);
         private int _consecutiveSlowFrames;
+        private int _consecutiveFastFrames;
         private bool _vgFixInjected;
         private bool _magicaTuned;
         private bool _restored;
         private bool _editorSkipWarned;
         private float _nextMaintain;
+        private float _nextFpsReport;
         private readonly List<string> _applyNotes = new List<string>(16);
 
         // 与 XYY_Mac_Helper.app 的数据目录一致：心跳 / playmode 状态 / apply 报告都写这里，
@@ -121,8 +123,10 @@ namespace Performance.MacGPU
                     key = ((int)type).ToString() + "|" + format;
                 else if (argLen == 1)
                     key = ((int)type).ToString() + "|" + format + "|" + args[0];
+                else if (argLen == 2)
+                    key = ((int)type).ToString() + "|" + format + "|" + args[0] + "," + args[1];
                 else
-                    key = ((int)type).ToString() + "|" + format + "|" + string.Join(",", args);
+                    key = ((int)type).ToString() + "|" + format + "|" + args[0] + "," + args[1] + "#" + argLen;
 
                 float now = Time.realtimeSinceStartup;
                 Entry e;
@@ -184,6 +188,8 @@ namespace Performance.MacGPU
         private static long s_lastMainThreadBeatUnix;
         private static bool s_savedLogStackTraceValid;
         private static StackTraceLogType s_savedLogStackTrace;
+        private static bool s_savedWarningStackTraceValid;
+        private static StackTraceLogType s_savedWarningStackTrace;
         private static bool s_savedTargetFrameRateValid;
         private static int s_savedTargetFrameRate;
         private static bool s_savedStreamingValid;
@@ -211,8 +217,21 @@ namespace Performance.MacGPU
             s_instance = this;
             DontDestroyOnLoad(gameObject);
             InstallLogFilter();
+            UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+            MacQualityProfile.OnProfileApplied += OnProfileAppliedRefreshReport;
             ApplyAll("Awake");
             HookCameraRendering();
+        }
+
+        private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            MacQualityProfile.NotifySceneChanged();
+        }
+
+        private void OnProfileAppliedRefreshReport()
+        {
+            if (config != null && config.writeApplyReport)
+                WriteApplyReport("ProfileApplied");
         }
 
         private void OnEnable()
@@ -225,6 +244,8 @@ namespace Performance.MacGPU
         {
             if (s_instance == this)
                 s_instance = null;
+            UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
+            MacQualityProfile.OnProfileApplied -= OnProfileAppliedRefreshReport;
             UnhookCameraRendering();
             RemoveLogFilter();
         }
@@ -260,9 +281,7 @@ namespace Performance.MacGPU
                 if (!MacQualityProfile.AllowSerializedMutation(config) && !_editorSkipWarned)
                 {
                     _editorSkipWarned = true;
-                    Log("Editor 下跳过画质封顶 / RenderScale / VSync / 相机 HDR（这些是资产序列化字段，"
-                        + "退出 Play 会被写回 urp_renderer.asset）。纯运行时修复照常启用。"
-                        + "要在 Editor 里也生效：config.allowEditorSerializedMutation = true（会写盘）。");
+                    Log("Editor 下跳过画质封顶 / RenderScale / VSync / 相机 HDR（已在 config 中禁用 allowEditorSerializedMutation）。");
                 }
                 MacQualityProfile.Apply(config);
             }
@@ -280,13 +299,44 @@ namespace Performance.MacGPU
             foreach (float v in _frameTimes) sum += v;
             _averageFrameTimeMs = _frameTimes.Count > 0 ? sum / _frameTimes.Count : 0f;
 
+            if (now >= _nextFpsReport)
+            {
+                if (_nextFpsReport > 0f && _frameTimes.Count >= 30 && _averageFrameTimeMs > 0.1f)
+                {
+                    float avgFps = 1000f / _averageFrameTimeMs;
+                    var urp = UniversalRenderPipeline.asset;
+                    float rs = urp != null ? urp.renderScale : 0f;
+                    Log($"帧率统计：均帧 {_averageFrameTimeMs:F1}ms ({avgFps:F1} fps) | RenderScale={rs:F2} | 屏幕 {Screen.width}×{Screen.height}");
+                }
+                _nextFpsReport = now + 30f;
+            }
+
+            float stepUpBudgetMs = config.targetFrameRate > 0
+                ? Mathf.Max(12f, (1000f / Mathf.Max(30, config.targetFrameRate)) + 1.2f)
+                : 12f;
+
             if (frameMs > config.frameTimeWarningThresholdMs)
-                _consecutiveSlowFrames++;
-            else if (_consecutiveSlowFrames > 0)
-                _consecutiveSlowFrames--;
+            {
+                // 单帧 >250ms 通常是切图/Shader编译/同步IO卡顿而非持续GPU填充率过载，不把 RenderScale 误压到底
+                if (frameMs < 250f)
+                    _consecutiveSlowFrames++;
+                _consecutiveFastFrames = 0;
+            }
+            else
+            {
+                if (_consecutiveSlowFrames > 0)
+                    _consecutiveSlowFrames--;
+                if (config.enableAdaptiveStepUp && _adaptiveSteps > 0
+                    && _averageFrameTimeMs > 0f && _averageFrameTimeMs <= stepUpBudgetMs)
+                    _consecutiveFastFrames++;
+                else
+                    _consecutiveFastFrames = 0;
+            }
 
             if (_consecutiveSlowFrames >= config.consecutiveDangerFramesToTrigger)
                 StepDownRenderScale();
+            else if (config.enableAdaptiveStepUp && _adaptiveSteps > 0 && _consecutiveFastFrames >= 180)
+                StepUpRenderScale();
         }
 
         private float _nextCloudMaintain;
@@ -382,12 +432,14 @@ namespace Performance.MacGPU
                 Log($"========== Mac 渲染适配 v2 应用（{source}）==========");
                 Log($"Metal={_isMetal} device={SystemInfo.graphicsDeviceName} shaderLevel={SystemInfo.graphicsShaderLevel}");
 
+#if UNITY_EDITOR
+                if (Application.isPlaying && MacQualityProfile.AllowSerializedMutation(config))
+                    EnsureRenderAssetSnapshotBeforeMutation();
+#endif
                 if (!MacQualityProfile.AllowSerializedMutation(config) && !_editorSkipWarned)
                 {
                     _editorSkipWarned = true;
-                    Log("Editor 下跳过画质封顶 / RenderScale / VSync / 相机 HDR（这些是资产序列化字段，"
-                        + "退出 Play 会被写回 urp_renderer.asset）。纯运行时修复照常启用。"
-                        + "要在 Editor 里也生效：config.allowEditorSerializedMutation = true（会写盘）。");
+                    Log("Editor 下跳过画质封顶 / RenderScale / VSync / 相机 HDR（已在 config 中禁用 allowEditorSerializedMutation）。");
                 }
                 MacQualityProfile.Apply(config);
                 MacMetalBufferGuard.Initialize(config);
@@ -407,6 +459,8 @@ namespace Performance.MacGPU
                     StartHeartbeat();
                     if (config.disallowAutoRefreshInPlayMode)
                         LockAutoRefreshForPlayMode();
+                    if (SceneView.sceneViews.Count > 0)
+                        Log("提示：当前存在已打开的 Scene 视图；若与 Game 视图同屏可见会每帧双倍渲染，测帧率请将 Scene 切到后台标签页或开 Maximize On Play。");
                 }
 #endif
 
@@ -549,6 +603,27 @@ namespace Performance.MacGPU
                 }
             }
 
+            if (config.disableWarningLogStackTraceOnMac)
+            {
+                try
+                {
+                    if (!s_savedWarningStackTraceValid)
+                    {
+                        s_savedWarningStackTrace = Application.GetStackTraceLogType(LogType.Warning);
+                        s_savedWarningStackTraceValid = true;
+                    }
+                    if (Application.GetStackTraceLogType(LogType.Warning) != StackTraceLogType.None)
+                    {
+                        Application.SetStackTraceLogType(LogType.Warning, StackTraceLogType.None);
+                        Log("已关闭 Warning 日志调用栈捕获（保留 Error/Exception/Assert）");
+                    }
+                }
+                catch (Exception e)
+                {
+                    Log($"设置 Warning 日志调用栈失败：{e.Message}");
+                }
+            }
+
             if (Application.isEditor && config.applyEditorTargetFrameRate && config.targetFrameRate > 0)
             {
                 try
@@ -572,7 +647,7 @@ namespace Performance.MacGPU
         }
 
         private float _nextMagicaScan;
-        private float _magicaScanInterval = 3f;
+        private float _magicaScanInterval = 5f;
 
         private void ApplyMagicaTuning()
         {
@@ -604,12 +679,13 @@ namespace Performance.MacGPU
             // 全场景扫描有成本（大世界几万个对象），所以按实测耗时自适应：
             // 平时 3 秒一次，扫一次超过 4ms 就退到 15 秒一次，避免"为了关布料反而自己造成掉帧"。
             float scanStart = Time.realtimeSinceStartup;
-            _nextMagicaScan = Time.unscaledTime + Mathf.Max(3f, _magicaScanInterval);
+            _nextMagicaScan = Time.unscaledTime + Mathf.Max(5f, _magicaScanInterval);
 
             try
             {
+                // 只扫激活中的 MagicaCloth（未激活对象池中的布料不会模拟，用 Exclude 可将 74ms 全场扫描压到 <1ms）
                 var cloths = UnityEngine.Object.FindObjectsByType<MagicaCloth>(
-                    FindObjectsInactive.Include, FindObjectsSortMode.None);
+                    FindObjectsInactive.Exclude, FindObjectsSortMode.None);
                 int n = 0;
                 for (int i = 0; i < cloths.Length; i++)
                 {
@@ -629,21 +705,21 @@ namespace Performance.MacGPU
                 Log($"MagicaCloth 屏蔽失败：{e.Message}");
             }
             float scanMs = (Time.realtimeSinceStartup - scanStart) * 1000f;
-            if (scanMs > 4f && _magicaScanInterval < 15f)
+            if (scanMs > 3f && _magicaScanInterval < 20f)
             {
-                _magicaScanInterval = 15f;
-                Log($"MagicaCloth 扫描耗时 {scanMs:F1}ms，改为 15 秒一次");
+                _magicaScanInterval = 20f;
+                Log($"MagicaCloth 扫描耗时 {scanMs:F1}ms，改为 20 秒一次");
             }
         }
 
         private void StepDownRenderScale()
         {
             _consecutiveSlowFrames = 0;
+            _consecutiveFastFrames = 0;
 
             if (_adaptiveSteps >= config.maxAdaptiveSteps)
                 return;
 
-            // 降档写的是 URP asset 的序列化字段，Editor 下不许碰（否则退出 Play 会被写盘）
             if (!MacQualityProfile.AllowSerializedMutation(config))
                 return;
 
@@ -653,12 +729,44 @@ namespace Performance.MacGPU
 
             float current = asset.renderScale;
             float next = Mathf.Max(current - config.adaptiveRenderScaleStep, config.renderScaleFloor);
-            if (next >= current - 0.001f)
+            next = Mathf.Floor(next * 100f) / 100f;
+            if (next >= current - 0.005f)
                 return;
 
             asset.renderScale = next;
             _adaptiveSteps++;
-            Log($"自适应：连续慢帧 -> RenderScale {current:F2} -> {next:F2}（第 {_adaptiveSteps}/{config.maxAdaptiveSteps} 档）");
+            Log($"自适应降档：连续慢帧（均帧 {_averageFrameTimeMs:F1}ms）-> RenderScale {current:F2} -> {next:F2}（第 {_adaptiveSteps}/{config.maxAdaptiveSteps} 档）");
+        }
+
+        private void StepUpRenderScale()
+        {
+            _consecutiveFastFrames = 0;
+
+            if (_adaptiveSteps <= 0)
+                return;
+
+            if (!MacQualityProfile.AllowSerializedMutation(config))
+                return;
+
+            var asset = UniversalRenderPipeline.asset;
+            if (asset == null)
+                return;
+
+            float ceiling = MacQualityProfile.EffectiveBaseRenderScale > 0.1f
+                ? MacQualityProfile.EffectiveBaseRenderScale
+                : config.renderScale;
+            float current = asset.renderScale;
+            float next = Mathf.Min(current + config.adaptiveRenderScaleStep, ceiling);
+            next = Mathf.Floor(next * 100f) / 100f;
+            if (next <= current + 0.005f)
+            {
+                _adaptiveSteps = 0;
+                return;
+            }
+
+            asset.renderScale = next;
+            _adaptiveSteps = Mathf.Max(0, _adaptiveSteps - 1);
+            Log($"自适应回升：持续流畅（均帧 {_averageFrameTimeMs:F1}ms）-> RenderScale {current:F2} -> {next:F2}（剩余降档 {_adaptiveSteps}/{config.maxAdaptiveSteps}）");
         }
 
         // ── 相机 hook ────────────────────────────────────────────────────────
@@ -721,6 +829,11 @@ namespace Performance.MacGPU
                 s_savedLogStackTraceValid = false;
                 try { Application.SetStackTraceLogType(LogType.Log, s_savedLogStackTrace); } catch { }
             }
+            if (s_savedWarningStackTraceValid)
+            {
+                s_savedWarningStackTraceValid = false;
+                try { Application.SetStackTraceLogType(LogType.Warning, s_savedWarningStackTrace); } catch { }
+            }
             if (s_savedTargetFrameRateValid)
             {
                 s_savedTargetFrameRateValid = false;
@@ -742,6 +855,7 @@ namespace Performance.MacGPU
 
         private void CollectReport()
         {
+            _applyNotes.Clear();
             _applyNotes.AddRange(MacQualityProfile.Report);
             var dropped = MacQualityProfile.Dropped;
             if (dropped.Count > 0)
@@ -754,6 +868,7 @@ namespace Performance.MacGPU
         {
             try
             {
+                CollectReport();
                 string dir = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.Personal),
                     "Library", "Application Support", C_STATE_DIR);
@@ -764,8 +879,12 @@ namespace Performance.MacGPU
                 sb.AppendLine($"time: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
                 sb.AppendLine($"platform: {Application.platform}  device: {SystemInfo.graphicsDeviceName}");
                 sb.AppendLine($"graphics: {SystemInfo.graphicsDeviceType}  shaderLevel: {SystemInfo.graphicsShaderLevel}");
+                sb.AppendLine($"screen: {Screen.width}x{Screen.height}  targetMaxPixels: {config.targetMaxRenderPixels}  effectiveScale: {MacQualityProfile.EffectiveBaseRenderScale:F2}");
+                if (_averageFrameTimeMs > 0.1f)
+                    sb.AppendLine($"avgFrameMs: {_averageFrameTimeMs:F1}  avgFps: {(1000f / _averageFrameTimeMs):F1}");
                 sb.AppendLine($"unity: {Application.unityVersion}");
                 sb.AppendLine();
+                sb.AppendLine($"--- {source} @ {DateTime.Now:HH:mm:ss} ---");
                 foreach (string line in _applyNotes)
                     sb.AppendLine(line);
 
@@ -1268,6 +1387,12 @@ namespace Performance.MacGPU
 
         [Serializable] private class SnapEntry { public string gid; public string json; }
         [Serializable] private class SnapList { public List<SnapEntry> items = new List<SnapEntry>(); }
+
+        private static void EnsureRenderAssetSnapshotBeforeMutation()
+        {
+            if (string.IsNullOrEmpty(SessionState.GetString(C_SNAPSHOT_KEY, "")))
+                SnapshotRenderAssets();
+        }
 
         private static void SnapshotRenderAssets()
         {

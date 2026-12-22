@@ -1989,7 +1989,16 @@ def op_mac_launch(
     _ensure_executable_bits(target, manifest_exec=info.get("executable", ""))
     _clear_quarantine(target)
 
-    cmd = ["/usr/bin/open", "-n", target]
+    # 关闭苹果 Metal 运行时调试/校验层，避免已有历史包在 Metal 驱动层产生额外 CPU/GPU 校验开销
+    cmd = [
+        "/usr/bin/open",
+        "-n",
+        "--env",
+        "MTL_DEBUG_LAYER=0",
+        "--env",
+        "MTL_SHADER_VALIDATION=0",
+        target,
+    ]
     extra = (extra_args or "").strip()
     extra_tokens = shlex.split(extra) if extra else []
     if extra_tokens:
