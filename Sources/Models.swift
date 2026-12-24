@@ -126,9 +126,15 @@ enum FileStatus: String {
     case templateMissing = "template missing"
 }
 
+enum InjectorGroup: String, Hashable {
+    case runtime
+    case editorMcp
+}
+
 struct InjectorTarget: Identifiable, Hashable {
     let id: String
     let relativePath: String
+    var group: InjectorGroup = .runtime
     var status: FileStatus = .templateMissing
 
     var basename: String { (relativePath as NSString).lastPathComponent }

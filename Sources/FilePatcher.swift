@@ -35,6 +35,7 @@ struct PatchPackMeta: Equatable {
 
 enum AdaptationCatalog {
     static let runtimeScriptsKey = "__runtime_scripts__"
+    static let editorMcpToolsKey = "__editor_mcp_tools__"
 
     static let packOrder: [String] = [
         "volumetric_clouds_metal",
@@ -101,8 +102,8 @@ enum AdaptationCatalog {
         case "unity_mcp_macos":
             return PatchPackMeta(
                 packName: packName,
-                title: "Unity MCP 集成",
-                subtitle: "macOS 原生拉起 McpServer 与 Antigravity 部署",
+                title: "Unity MCP 集成与 AI 友好增强",
+                subtitle: "macOS AI 增强版 Server、Nullable/Enum Schema、退 Play 防崩护栏与 BT 落盘强校验",
                 icon: "puzzlepiece.extension.fill"
             )
         default:
@@ -139,7 +140,11 @@ enum AdaptationCatalog {
         case "ainpc-debugger-window-macos": return "AINpc 调试浮窗 macOS 屏幕边界兼容（防 Not implemented on OSX）"
         case "wins-screen-manager-macos": return "世界编辑器 ScreenManager macOS DPI/屏幕布局兼容（隔离 Win32 API）"
         case "wins-search-menu-window-macos": return "SearchMenuWindow 弹窗防空窗残留与异常安全关闭（macOS）"
-        case "unity-mcp-lifecycle-macos": return "macOS 原生拉起 McpServer.dll（自动查 dotnet + RollForward）"
+        case "unity-mcp-lifecycle-macos": return "macOS 优先拉起 Helper AI 增强版 McpServer + 自动查 dotnet/RollForward + 默认自连"
+        case "unity-mcp-schema-macos": return "解包 Nullable<T>/long/Enum 参数 Schema（修 expected_revision 等弱类型误判）"
+        case "unity-mcp-refresh-guard-macos": return "macOS 退 Play Mode 10s 域重载防崩护栏 + 合法参数枚举报错提示"
+        case "unity-mcp-bt-saver-clean": return "BT 写盘强清 (Clone) 污染并兜底 SaveAssets"
+        case "unity-mcp-bt-commit-verify": return "bt_commit_edit 落盘前后字节校验与重试（杜绝假成功未写盘）"
         case "osx-conn-login-type": return "补齐 OSXPlayer 登录握手平台映射（防服务端踢断）"
         case "osx-svo-pathfinder-skip": return "macOS 跳过 Windows 独占 EcoSVO 寻路插件加载"
         case "osx-xasset-longpath": return "限制 \\\\?\\ 长路径前缀仅在 Windows 生效"

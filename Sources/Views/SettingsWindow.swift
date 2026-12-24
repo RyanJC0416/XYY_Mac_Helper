@@ -26,7 +26,7 @@ struct RenderAdaptPageView: View {
         VStack(spacing: 0) {
             HIGPageHeader(
                 title: "Mac 适配",
-                subtitle: "\(targets.count) 个 Metal 运行时脚本 · \(state.filePatchRows.count) 个工程补丁（\(totalRules) 处规则）· 自动纳入 P4 CL",
+                subtitle: "\(targets.count) 个托管脚本 · \(state.filePatchRows.count) 个工程补丁（\(totalRules) 处规则）· 自动纳入 P4 CL",
                 icon: "cpu",
                 iconColor: .purple
             ) {
@@ -420,7 +420,7 @@ struct PerforceSettings: View {
 enum AdaptFilterMode: String, CaseIterable, Identifiable, Hashable {
     case all = "全部"
     case attention = "待处理"
-    case scripts = "运行时脚本"
+    case scripts = "托管脚本"
     case patches = "工程补丁"
     var id: String { rawValue }
 }
@@ -487,12 +487,23 @@ struct InjectSettings: View {
         return result
     }
 
+    private var visibleRuntimeScripts: [InjectorTarget] {
+        visibleScripts.filter { $0.group == .runtime }
+    }
+
+    private var visibleEditorMcpScripts: [InjectorTarget] {
+        visibleScripts.filter { $0.group == .editorMcp }
+    }
+
     private var isForceExpanded: Bool {
         !qLower.isEmpty || filter == .attention
     }
 
     private var allGroupKeys: [String] {
-        [AdaptationCatalog.runtimeScriptsKey] + visiblePatchGroups.map { $0.meta.packName }
+        var keys: [String] = []
+        if !visibleRuntimeScripts.isEmpty { keys.append(AdaptationCatalog.runtimeScriptsKey) }
+        if !visibleEditorMcpScripts.isEmpty { keys.append(AdaptationCatalog.editorMcpToolsKey) }
+        return keys + visiblePatchGroups.map { $0.meta.packName }
     }
 
     var body: some View {
@@ -581,13 +592,31 @@ struct InjectSettings: View {
                 icon: filter == .attention ? "checkmark.seal.fill" : "magnifyingglass",
                 iconColor: filter == .attention ? .green : .secondary,
                 title: filter == .attention ? "全部 \(totalItemsCount) 项 Mac 适配均已生效" : "没有匹配的适配条目",
-                caption: filter == .attention ? "5 个 Metal 运行时脚本与 \(patchRows.count) 个跨平台补丁文件均与真源一致。" : "请尝试修改搜索关键词或切换筛选类别。"
+                caption: filter == .attention ? "\(targets.count) 个托管脚本与 \(patchRows.count) 个跨平台补丁文件均与真源一致。" : "请尝试修改搜索关键词或切换筛选类别。"
             )
             .frame(minHeight: 220)
         } else {
             VStack(spacing: 10) {
-                if !visibleScripts.isEmpty {
-                    runtimeScriptsGroupCard(visibleScripts)
+                if !visibleRuntimeScripts.isEmpty {
+                    scriptGroupCard(
+                        key: AdaptationCatalog.runtimeScriptsKey,
+                        title: "Metal 运行时脚本",
+                        subtitle: "Assets/scripts/Performance/ · 运行时兜底、画质封顶与 VG 投影修复",
+                        icon: "cpu",
+                        accent: .purple,
+                        list: visibleRuntimeScripts
+                    )
+                }
+
+                if !visibleEditorMcpScripts.isEmpty {
+                    scriptGroupCard(
+                        key: AdaptationCatalog.editorMcpToolsKey,
+                        title: "Unity MCP 扩展工具",
+                        subtitle: "Assets/Editor/MCPTools/ · Timeline 官方导出与 AI 友好扩展（增量验错 / 紧凑 BT / 资产检视 / Timeline 读写）",
+                        icon: "puzzlepiece.extension.fill",
+                        accent: .indigo,
+                        list: visibleEditorMcpScripts
+                    )
                 }
 
                 ForEach(visiblePatchGroups, id: \.meta.packName) { group in
@@ -619,28 +648,35 @@ struct InjectSettings: View {
     }
 
     @ViewBuilder
-    private func runtimeScriptsGroupCard(_ list: [InjectorTarget]) -> some View {
+    private func scriptGroupCard(
+        key: String,
+        title: String,
+        subtitle: String,
+        icon symbol: String,
+        accent: Color,
+        list: [InjectorTarget]
+    ) -> some View {
         let issues = list.filter { targetNeedsAttention($0) }.count
-        let isOpen = isForceExpanded || expandedPacks.contains(AdaptationCatalog.runtimeScriptsKey)
+        let isOpen = isForceExpanded || expandedPacks.contains(key)
 
         VStack(spacing: 0) {
             Button {
-                toggleGroup(AdaptationCatalog.runtimeScriptsKey)
+                toggleGroup(key)
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: isOpen ? "chevron.down" : "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 12)
-                    Image(systemName: "cpu")
+                    Image(systemName: symbol)
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.purple)
+                        .foregroundStyle(accent)
                         .frame(width: 22, height: 22)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.purple.opacity(0.12)))
+                        .background(RoundedRectangle(cornerRadius: 6).fill(accent.opacity(0.12)))
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Metal 运行时脚本")
+                        Text(title)
                             .font(.system(size: 12.5, weight: .semibold))
-                        Text("Assets/scripts/Performance/ · 运行时兜底、画质封顶与 VG 投影修复")
+                        Text(subtitle)
                             .font(Theme.TypeStyle.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -804,8 +840,11 @@ struct InjectSettings: View {
         if patchRows.isEmpty && targets.isEmpty { return }
         initializedExpansion = true
         var autoOpen = Set<String>()
-        if targets.contains(where: { targetNeedsAttention($0) }) {
+        if targets.contains(where: { $0.group == .runtime && targetNeedsAttention($0) }) {
             autoOpen.insert(AdaptationCatalog.runtimeScriptsKey)
+        }
+        if targets.contains(where: { $0.group == .editorMcp && targetNeedsAttention($0) }) {
+            autoOpen.insert(AdaptationCatalog.editorMcpToolsKey)
         }
         for row in patchRows where row.status != .applied {
             autoOpen.insert(row.patch.packName)
@@ -881,6 +920,8 @@ struct InjectSettings: View {
         case "MacMetalBufferGuard.cs": return "Metal 丢 draw 兜底"
         case "MacQualityProfile.cs": return "画质档位封顶"
         case "MacVgGpuVpFixFeature.cs": return "VG 投影修复"
+        case "TimelineExportTool.cs": return "常驻 Timeline→TimeAction 官方 MCP 导出（免域重载）"
+        case "McpAiHelperTools.cs": return "AI 友好扩展（增量验错 / 紧凑 BT / 资产检视 / Timeline 安全写）"
         default: return ""
         }
     }

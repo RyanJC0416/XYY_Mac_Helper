@@ -89,9 +89,32 @@ if [ -d "Resources/launcher" ]; then
   cp -R Resources/launcher/* "$APP/Contents/Resources/launcher/"
 fi
 
+if [ -d "Resources/unity_mcp/server_src" ]; then
+  DOTNET_BIN=""
+  for cand in "$HOME/.local/bin/dotnet" "/usr/local/share/dotnet/dotnet" "/opt/homebrew/bin/dotnet" "$(command -v dotnet 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      DOTNET_BIN="$cand"
+      break
+    fi
+  done
+  if [ -n "$DOTNET_BIN" ]; then
+    echo "Building AI-enhanced McpServer.dll…"
+    "$DOTNET_BIN" build "Resources/unity_mcp/server_src/McpServer.csproj" -c Release -o "Resources/unity_mcp/server" --nologo -v minimal
+  else
+    echo "WARN: dotnet not found; using prebuilt Resources/unity_mcp/server/McpServer.dll if present" >&2
+  fi
+fi
+
 if [ -d "Resources/unity_mcp" ]; then
   mkdir -p "$APP/Contents/Resources/unity_mcp"
-  cp -R Resources/unity_mcp/* "$APP/Contents/Resources/unity_mcp/"
+  cp "Resources/unity_mcp/xyy_unity_mcp.py" "$APP/Contents/Resources/unity_mcp/"
+  if [ -d "Resources/unity_mcp/server" ]; then
+    mkdir -p "$APP/Contents/Resources/unity_mcp/server"
+    cp "Resources/unity_mcp/server/McpServer.dll" \
+       "Resources/unity_mcp/server/McpServer.deps.json" \
+       "Resources/unity_mcp/server/McpServer.runtimeconfig.json" \
+       "$APP/Contents/Resources/unity_mcp/server/"
+  fi
 fi
 
 if [ -d "Resources/bincmd" ]; then
@@ -111,7 +134,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key><string>XYY_Mac_Helper</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleShortVersionString</key><string>2.18.16</string>
+    <key>CFBundleShortVersionString</key><string>2.18.17</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>

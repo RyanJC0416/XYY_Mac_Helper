@@ -27,19 +27,25 @@ struct UnityInjector {
     let unityProjectPath: String
     let p4: P4Manager
 
-    // 1. Runtime Play-mode rendering adaptation (Metal)
-    /// 注入清单：5 个脚本 + 各自的 .meta + 目录 meta。
-    /// .meta 必须由 App 提供固定 GUID：如果交给 Unity 导入时生成，每台机器的 GUID 都不一样，
+    // 1. Runtime Play-mode rendering adaptation (Metal) + Editor MCP permanent tools
+    /// 注入清单：5 个 Metal 运行时脚本（含目录 meta）+ 1 个常驻 Editor MCP 工具（TimelineExportTool），
+    /// 每个脚本均附固定 GUID 的 .meta：如果交给 Unity 导入时生成，每台机器的 GUID 都不一样，
     /// 任何引用这些脚本的资产（例如 MacGPUConfig.asset）在别人机器上都会变成 Missing Script。
     static let innerSafeSpecs: [InjectorTarget] = {
         let dir = "Assets/scripts/Performance"
         let names = ["MacGPUSafeGuard", "MacGPUConfig", "MacMetalBufferGuard",
                      "MacQualityProfile", "MacVgGpuVpFixFeature"]
-        var specs: [InjectorTarget] = [InjectorTarget(id: "PerformanceFolderMeta", relativePath: "Assets/scripts/Performance.meta")]
+        var specs: [InjectorTarget] = [InjectorTarget(id: "PerformanceFolderMeta", relativePath: "Assets/scripts/Performance.meta", group: .runtime)]
         for n in names {
-            specs.append(InjectorTarget(id: n, relativePath: "\(dir)/\(n).cs"))
-            specs.append(InjectorTarget(id: n + "Meta", relativePath: "\(dir)/\(n).cs.meta"))
+            specs.append(InjectorTarget(id: n, relativePath: "\(dir)/\(n).cs", group: .runtime))
+            specs.append(InjectorTarget(id: n + "Meta", relativePath: "\(dir)/\(n).cs.meta", group: .runtime))
         }
+        // 2. 常驻 Unity MCP 扩展工具（Assets/Editor/MCPTools.meta 已由 P4 跟踪，仅托管脚本本体与固定 GUID .meta）
+        let mcpDir = "Assets/Editor/MCPTools"
+        specs.append(InjectorTarget(id: "TimelineExportTool", relativePath: "\(mcpDir)/TimelineExportTool.cs", group: .editorMcp))
+        specs.append(InjectorTarget(id: "TimelineExportToolMeta", relativePath: "\(mcpDir)/TimelineExportTool.cs.meta", group: .editorMcp))
+        specs.append(InjectorTarget(id: "McpAiHelperTools", relativePath: "\(mcpDir)/McpAiHelperTools.cs", group: .editorMcp))
+        specs.append(InjectorTarget(id: "McpAiHelperToolsMeta", relativePath: "\(mcpDir)/McpAiHelperTools.cs.meta", group: .editorMcp))
         return specs
     }()
 

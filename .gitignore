@@ -6,6 +6,9 @@
 /XYY_Mac_Helper.app/
 /Resources/bin/
 /Resources/bincmd/
+/Resources/unity_mcp/server/
+/Resources/unity_mcp/server_src/bin/
+/Resources/unity_mcp/server_src/obj/
 
 # Runtime data
 snapshots/

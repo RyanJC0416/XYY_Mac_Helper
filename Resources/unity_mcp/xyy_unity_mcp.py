@@ -86,7 +86,10 @@ def resolve_paths(workspace: str = "", unity_project: str = "") -> dict[str, str
     if unity_dir:
         unity_dir = os.path.normpath(unity_dir)
 
-    dll_path = os.path.join(ws_root, "client", "dev", "tools", "unitymcp", "Server~", "net8", "McpServer.dll") if ws_root else ""
+    bundled_dll = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server", "McpServer.dll")
+    ws_dll = os.path.join(ws_root, "client", "dev", "tools", "unitymcp", "Server~", "net8", "McpServer.dll") if ws_root else ""
+    dll_path = bundled_dll if os.path.isfile(bundled_dll) else ws_dll
+    server_source = "bundled-ai" if os.path.isfile(bundled_dll) else "workspace"
     settings_path = os.path.join(unity_dir, "UserSettings", "tz-unity-mcp.json") if unity_dir else ""
     pid_file = os.path.join(unity_dir, "Temp", "mcp-server.pid") if unity_dir else "/tmp/tz-unity-mcp.pid"
     unity_bin = str(plist.get("xyy.unityEditorBinary") or "").strip()
@@ -101,6 +104,7 @@ def resolve_paths(workspace: str = "", unity_project: str = "") -> dict[str, str
         "unity_project": unity_dir,
         "unity_editor_binary": unity_bin,
         "server_dll": dll_path,
+        "server_source": server_source,
         "local_settings_path": settings_path,
         "pid_file": pid_file,
     }
@@ -507,9 +511,24 @@ def list_deployments(url: str) -> list[dict[str, Any]]:
 # Live MCP HTTP Probe (`editor_state`)
 # ---------------------------------------------------------------------------
 
+def probe_health_http(http_port: int = DEFAULT_HTTP_PORT, timeout: float = 1.5) -> Optional[dict[str, Any]]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{http_port}/health", method="GET")
+        with opener.open(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(data, dict) and data.get("server_ok"):
+                    return data
+    except Exception:
+        pass
+    return None
+
+
 def probe_mcp_http(http_port: int = DEFAULT_HTTP_PORT, timeout: float = 3.0) -> dict[str, Any]:
     url = _http_url(http_port)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    health = probe_health_http(http_port, timeout=min(timeout, 1.5))
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
@@ -539,15 +558,21 @@ def probe_mcp_http(http_port: int = DEFAULT_HTTP_PORT, timeout: float = 3.0) -> 
             return new_sid, json.loads(raw)
 
     result: dict[str, Any] = {
-        "http_ok": False,
-        "server_name": "",
-        "server_version": "",
+        "http_ok": bool(health),
+        "server_name": str((health or {}).get("server_name") or ""),
+        "server_version": str((health or {}).get("server_version") or ""),
+        "tool_count": int((health or {}).get("tool_count") or 0),
+        "sse_clients": int((health or {}).get("sse_clients") or 0),
+        "health_endpoint": bool(health),
         "editor_connected": False,
         "is_compiling": False,
         "is_updating": False,
         "ready_for_tools": False,
         "error": "",
     }
+    if health and not health.get("unity_connected"):
+        result["error"] = "Unity Editor is not connected (via /health)"
+        return result
     try:
         sid, init_resp = post({
             "jsonrpc": "2.0",
@@ -956,10 +981,43 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_rs.add_argument("--wait-sec", type=float, default=12.0)
     p_rs.add_argument("--json", action="store_true")
 
+    p_doc = sub.add_parser("doctor")
+    p_doc.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "status":
             res = op_status(args.workspace, args.unity_project, args.bridge_port, args.http_port)
+        elif args.cmd == "doctor":
+            paths = resolve_paths(args.workspace, args.unity_project)
+            st = op_status(args.workspace, args.unity_project, args.bridge_port, args.http_port)
+            health = probe_health_http(args.http_port) if st["server_running"] else None
+            tools_registered: list[str] = []
+            if st["server_running"]:
+                try:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    req = urllib.request.Request(
+                        _http_url(args.http_port),
+                        data=json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/list"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with opener.open(req, timeout=2.0) as resp:
+                        tl = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        tools_registered = [t.get("name", "") for t in (tl.get("result") or {}).get("tools") or []]
+                except Exception:
+                    pass
+            expected_ai = ["batch_execute", "timeline_export", "mcp_verify_refresh", "bt_outline_compact", "asset_inspect", "timeline_patch"]
+            res = {
+                **st,
+                "server_source": paths.get("server_source", ""),
+                "server_dll": paths.get("server_dll", ""),
+                "health": health,
+                "ai_enhanced_server": bool(health and "mac-ai" in str(health.get("server_version", ""))),
+                "registered_tool_count": len(tools_registered),
+                "ai_tools_present": [t for t in expected_ai if t in tools_registered],
+                "ai_tools_missing": [t for t in expected_ai if t not in tools_registered],
+            }
         elif args.cmd == "ensure":
             res = op_ensure(
                 workspace=args.workspace,
