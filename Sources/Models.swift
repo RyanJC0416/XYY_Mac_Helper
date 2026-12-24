@@ -109,6 +109,28 @@ struct P4Env: Equatable {
     var clientRoot: String = ""
 }
 
+struct P4ClientInfo: Identifiable, Hashable, Sendable {
+    let name: String
+    let root: String
+    let host: String
+    let stream: String
+    let lineEnd: String
+    let isLocalHost: Bool
+
+    var id: String { name }
+
+    var streamShort: String {
+        let s = stream.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "经典视图" }
+        return s.split(separator: "/").last.map(String.init) ?? s
+    }
+
+    var pickerLabel: String {
+        let loc = isLocalHost ? "本机" : (host.isEmpty ? "跨机" : host)
+        return "\(name) · \(streamShort) · [\(loc)]"
+    }
+}
+
 struct P4Changelist: Identifiable, Hashable {
     let id: String
     let description: String

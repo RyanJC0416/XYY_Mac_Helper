@@ -5,6 +5,7 @@ private enum SubmitTabMode: String, CaseIterable, Identifiable, Hashable {
     case submit = "提交 CL"
     case reconcile = "对比入库"
     case sync = "同步更新"
+    case merge = "Release 合入"
     var id: String { rawValue }
 }
 
@@ -60,14 +61,20 @@ struct SubmitView: View {
     @State private var syncMoveNewDesc: String = "[sync] 保留拉新冲突的本地修改"
     @State private var runningForceSync: Bool = false
 
-    // P4 环境切换
+    // P4 环境与会话级 Workspace 切换（不污染全局 state.p4Client）
     @State private var activeEnvName: String = ""
     @State private var activePort: String = ""
     @State private var activeCheckServer: String = ""
+    @State private var sessionClientOverride: String = ""
     @State private var bannerError: String? = nil
 
     private var workspaceRoot: String {
-        state.resolvedWorkspaceRoot()
+        if !sessionClientOverride.isEmpty,
+           let ws = info?.workspaces.first(where: { $0.name == sessionClientOverride }),
+           ws.isLocal, !ws.root.isEmpty {
+            return ws.root
+        }
+        return state.resolvedWorkspaceRoot()
     }
 
     private var effectivePort: String? {
@@ -80,7 +87,8 @@ struct SubmitView: View {
     }
 
     private var activeClientOverride: String? {
-        state.p4Client.isEmpty ? nil : state.p4Client
+        if !sessionClientOverride.isEmpty { return sessionClientOverride }
+        return state.p4Client.isEmpty ? nil : state.p4Client
     }
 
     var body: some View {
@@ -132,6 +140,19 @@ struct SubmitView: View {
                                 .allowsHitTesting(tab == .sync)
                                 .accessibilityHidden(tab != .sync)
                                 .zIndex(tab == .sync ? 1 : 0)
+                        }
+                        if visitedTabs.contains(.merge) || tab == .merge {
+                            SubmitMergeView(
+                                workspaceRoot: state.resolvedWorkspaceRoot(),
+                                effectivePort: effectivePort,
+                                effectiveUser: effectiveUser,
+                                mainClient: state.p4Client.isEmpty ? info?.p4client : state.p4Client
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .opacity(tab == .merge ? 1 : 0)
+                            .allowsHitTesting(tab == .merge)
+                            .accessibilityHidden(tab != .merge)
+                            .zIndex(tab == .merge ? 1 : 0)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -227,6 +248,41 @@ struct SubmitView: View {
                     .background(Capsule().fill(Theme.wellBackground))
                     .fixedSize()
                     .help(inf.check_server_ok ? "CheckServer 就绪（队列 \(inf.queue_total)）" : "CheckServer 离线")
+
+                    if !inf.workspaces.isEmpty {
+                        let localWS = inf.workspaces.filter(\.isLocal)
+                        let remoteWS = inf.workspaces.filter { !$0.isLocal }
+                        let currentChoice = sessionClientOverride.isEmpty ? inf.p4client : sessionClientOverride
+                        Picker("", selection: Binding(
+                            get: { currentChoice },
+                            set: { picked in
+                                sessionClientOverride = (picked == state.p4Client) ? "" : picked
+                                refreshAll()
+                            }
+                        )) {
+                            if !inf.workspaces.contains(where: { $0.name == currentChoice }) && !currentChoice.isEmpty {
+                                Text(currentChoice).tag(currentChoice)
+                            }
+                            if !localWS.isEmpty {
+                                Section("本机 Workspace（会话切换，不改全局设置）") {
+                                    ForEach(localWS) { ws in
+                                        Text("\(ws.name) · \(ws.streamShort)").tag(ws.name)
+                                    }
+                                }
+                            }
+                            if !remoteWS.isEmpty {
+                                Section("跨机 Workspace") {
+                                    ForEach(remoteWS) { ws in
+                                        Text(ws.pickerLabel).tag(ws.name)
+                                    }
+                                }
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(minWidth: 130, maxWidth: 195)
+                        .controlSize(.small)
+                        .help("会话级切换当前操作的 Perforce Workspace（不修改「设置」中的默认主工作区）")
+                    }
 
                     if !inf.env_presets.isEmpty {
                         Picker("", selection: $activeEnvName) {

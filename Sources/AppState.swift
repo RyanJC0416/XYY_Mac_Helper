@@ -76,6 +76,10 @@ final class AppState: ObservableObject {
 
     @Published var p4Env: P4Env = P4Env()
     @Published var p4Error: String? = nil
+    @Published var p4Clients: [P4ClientInfo] = []
+    @Published var p4ClientsLoading: Bool = false
+    @Published var p4ClientsError: String? = nil
+    private var p4ClientsFetchedAt: Date? = nil
     @Published var changelists: [P4Changelist] = []
     @Published var newChangelistError: String? = nil
 
@@ -456,27 +460,71 @@ final class AppState: ObservableObject {
         }
     }
 
-    func refreshP4() {
+    func refreshP4(forceClients: Bool = false) {
         guard !busy.contains(.p4) else { return }
         busy.insert(.p4)
         let p4 = makeP4()
+        let needClients = forceClients
+            || p4Clients.isEmpty
+            || p4ClientsFetchedAt == nil
+            || Date().timeIntervalSince(p4ClientsFetchedAt ?? .distantPast) > 60
         Task.detached(priority: .userInitiated) {
             let (envR, envErr) = p4.readEnv()
             let cls: [P4Changelist]
             let finalErr: String?
+            var fetchedClients: [P4ClientInfo]? = nil
+            var clientsErr: String? = nil
             if envErr == nil {
                 let (list, listErr) = p4.listPendingChangelists(env: envR)
                 cls = list
                 finalErr = listErr
+                if needClients {
+                    let (cList, cErr) = p4.listClients(user: envR.user, currentHost: envR.host)
+                    if cErr == nil { fetchedClients = cList } else { clientsErr = cErr }
+                }
             } else {
                 cls = []
                 finalErr = envErr
             }
+            let finalClients = fetchedClients
+            let finalClientsErr = clientsErr
             await MainActor.run {
                 self.p4Env = envR
                 self.p4Error = finalErr
                 self.changelists = cls
+                if let finalClients {
+                    self.p4Clients = finalClients
+                    self.p4ClientsFetchedAt = Date()
+                    self.p4ClientsError = nil
+                } else if let finalClientsErr {
+                    self.p4ClientsError = finalClientsErr
+                }
                 self.busy.remove(.p4)
+            }
+        }
+    }
+
+    func refreshP4Clients(force: Bool = true) {
+        guard !p4ClientsLoading else { return }
+        if !force, let at = p4ClientsFetchedAt, Date().timeIntervalSince(at) <= 60, !p4Clients.isEmpty {
+            return
+        }
+        p4ClientsLoading = true
+        p4ClientsError = nil
+        let p4 = makeP4()
+        let userHint = p4User.isEmpty ? p4Env.user : p4User
+        let hostHint = p4Env.host
+        Task.detached(priority: .userInitiated) {
+            let (list, err) = p4.listClients(user: userHint, currentHost: hostHint)
+            await MainActor.run {
+                self.p4ClientsLoading = false
+                if let err {
+                    self.p4ClientsError = err
+                } else {
+                    self.p4Clients = list
+                    self.p4ClientsFetchedAt = Date()
+                    self.p4ClientsError = nil
+                }
             }
         }
     }

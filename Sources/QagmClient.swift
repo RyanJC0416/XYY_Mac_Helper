@@ -483,6 +483,7 @@ struct QagmCombatState: Decodable, Equatable, Sendable {
     var clientAi: Bool = true
     var damageRatio: Double = 1.0
     var speedRatio: Double = 1.0
+    var knownFields: Set<String> = []
 
     enum CodingKeys: String, CodingKey {
         case ok, damageNumbers, playerInvincible, runtimeCollisionWire
@@ -492,21 +493,51 @@ struct QagmCombatState: Decodable, Equatable, Sendable {
 
     init() {}
 
+    func isKnown(_ key: String) -> Bool {
+        ok && knownFields.contains(key)
+    }
+
+    func numericValue(for key: String) -> Double? {
+        guard isKnown(key) else { return nil }
+        switch key {
+        case "damageNumbers": return damageNumbers ? 1 : 0
+        case "playerInvincible": return playerInvincible ? 1 : 0
+        case "runtimeCollisionWire": return runtimeCollisionWire ? 1 : 0
+        case "infiniteHp": return infiniteHp ? 1 : 0
+        case "infiniteMp": return infiniteMp ? 1 : 0
+        case "infiniteSp": return infiniteSp ? 1 : 0
+        case "infiniteEssenceBlood": return infiniteEssenceBlood ? 1 : 0
+        case "hitActionImmune": return hitActionImmune ? 1 : 0
+        case "hitMoveImmune": return hitMoveImmune ? 1 : 0
+        case "clientAi": return clientAi ? 1 : 0
+        case "damageRatio": return damageRatio
+        case "speedRatio": return speedRatio
+        default: return nil
+        }
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ok = c.decodeLossyBool(forKey: .ok)
-        damageNumbers = c.decodeLossyBool(forKey: .damageNumbers)
-        playerInvincible = c.decodeLossyBool(forKey: .playerInvincible)
-        runtimeCollisionWire = c.decodeLossyBool(forKey: .runtimeCollisionWire)
-        infiniteHp = c.decodeLossyBool(forKey: .infiniteHp)
-        infiniteMp = c.decodeLossyBool(forKey: .infiniteMp)
-        infiniteSp = c.decodeLossyBool(forKey: .infiniteSp)
-        infiniteEssenceBlood = c.decodeLossyBool(forKey: .infiniteEssenceBlood)
-        hitActionImmune = c.decodeLossyBool(forKey: .hitActionImmune)
-        hitMoveImmune = c.decodeLossyBool(forKey: .hitMoveImmune)
-        clientAi = c.decodeLossyBool(forKey: .clientAi, default: true)
-        damageRatio = c.decodeLossyDouble(forKey: .damageRatio, default: 1.0)
-        speedRatio = c.decodeLossyDouble(forKey: .speedRatio, default: 1.0)
+        var known = Set<String>()
+        func mark(_ k: CodingKeys) {
+            if c.contains(k), (try? c.decodeNil(forKey: k)) == false {
+                known.insert(k.rawValue)
+            }
+        }
+        mark(.damageNumbers); damageNumbers = c.decodeLossyBool(forKey: .damageNumbers)
+        mark(.playerInvincible); playerInvincible = c.decodeLossyBool(forKey: .playerInvincible)
+        mark(.runtimeCollisionWire); runtimeCollisionWire = c.decodeLossyBool(forKey: .runtimeCollisionWire)
+        mark(.infiniteHp); infiniteHp = c.decodeLossyBool(forKey: .infiniteHp)
+        mark(.infiniteMp); infiniteMp = c.decodeLossyBool(forKey: .infiniteMp)
+        mark(.infiniteSp); infiniteSp = c.decodeLossyBool(forKey: .infiniteSp)
+        mark(.infiniteEssenceBlood); infiniteEssenceBlood = c.decodeLossyBool(forKey: .infiniteEssenceBlood)
+        mark(.hitActionImmune); hitActionImmune = c.decodeLossyBool(forKey: .hitActionImmune)
+        mark(.hitMoveImmune); hitMoveImmune = c.decodeLossyBool(forKey: .hitMoveImmune)
+        mark(.clientAi); clientAi = c.decodeLossyBool(forKey: .clientAi, default: true)
+        mark(.damageRatio); damageRatio = c.decodeLossyDouble(forKey: .damageRatio, default: 1.0)
+        mark(.speedRatio); speedRatio = c.decodeLossyDouble(forKey: .speedRatio, default: 1.0)
+        knownFields = known
     }
 }
 
@@ -707,17 +738,23 @@ struct QagmMissionStep: Decodable, Identifiable, Equatable, Sendable {
     var tid: Int = 0
     var isCur: Bool = false
     var st: String = ""
+    var sc: Int = 0
+    var ns: Int = 0
+    var nf: Int = 0
     var name: String = ""
     var objs: [QagmMissionObj] = []
     var id: Int { tid }
 
-    enum CodingKeys: String, CodingKey { case tid, isCur, st, name, desc, objs }
+    enum CodingKeys: String, CodingKey { case tid, isCur, st, sc, ns, nf, name, desc, objs }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tid = c.decodeLossyInt(forKey: .tid)
         isCur = c.decodeLossyBool(forKey: .isCur)
         st = c.decodeLossyString(forKey: .st)
+        sc = c.decodeLossyInt(forKey: .sc)
+        ns = c.decodeLossyInt(forKey: .ns)
+        nf = c.decodeLossyInt(forKey: .nf)
         let n1 = c.decodeLossyString(forKey: .name)
         let n2 = c.decodeLossyString(forKey: .desc)
         name = !n1.isEmpty ? n1 : n2
@@ -1196,6 +1233,27 @@ final class QagmDiskStore: @unchecked Sendable {
             return nil
         }
         return String(text[range]).trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    }
+
+    /// Reads optional external fallback ShareServer URL (`share_url_external`) from workspace launcher/QAGM JSON without hardcoding IPs.
+    func detectWorkspaceExternalShareServerURL(workspaceRoot: String) -> String? {
+        let ws = workspaceRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ws.isEmpty else { return nil }
+        let candidates = [
+            URL(fileURLWithPath: ws).appendingPathComponent("client/dev/tools/qagm/WinExe/qagm_config.json"),
+            URL(fileURLWithPath: ws).appendingPathComponent("client/dev/tools/qagm/qagm_config.json"),
+            URL(fileURLWithPath: ws).appendingPathComponent("client/dev/tools/qagm/WinExe/build/qagm_config.json"),
+        ]
+        for url in candidates {
+            guard let data = try? Data(contentsOf: url),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ext = obj["share_url_external"] as? String else { continue }
+            let trimmed = ext.trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\n\r"))
+            if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+                return trimmed
+            }
+        }
+        return nil
     }
 
     func currentSessionLogURL() -> URL? {
@@ -1889,9 +1947,19 @@ final class QagmStore: ObservableObject {
     @Published var missionPaused: Bool = false
     @Published var missionSelectedKey: String = ""
 
+    // Combat Readback Hardening & Sub-controllers
+    @Published var combatStateLoaded: Bool = false
+    @Published var combatStatusHint: String = "未读取客户端状态"
+    @Published var combatStatusIsWarning: Bool = false
+
     let disk: QagmDiskStore
     let bridge = QagmBridgeClient()
     let share = QagmShareClient()
+    let catalogStore = QagmCatalogStore()
+    let missionAutoRun = QagmMissionAutoRunController()
+
+    private var externalShareURL: String = ""
+    private var lastCombatBridgeURL: String = ""
 
     private var heartbeatTask: Task<Void, Never>?
     private var monitorTask: Task<Void, Never>?
@@ -1943,6 +2011,11 @@ final class QagmStore: ObservableObject {
             settings.shareServerURL = detected
             disk.saveSettings(settings)
         }
+        if let ext = disk.detectWorkspaceExternalShareServerURL(workspaceRoot: ws) {
+            externalShareURL = ext
+        }
+        catalogStore.configureWorkspace(ws)
+        lastCombatBridgeURL = QagmBridgeClient.normalizeBaseURL(bridgeURL)
     }
 
     func importFromWorkspace(workspaceRoot: String) {
@@ -1954,15 +2027,29 @@ final class QagmStore: ObservableObject {
             shareURL = detected
             saveSettings()
         }
+        if let ext = disk.detectWorkspaceExternalShareServerURL(workspaceRoot: workspaceRoot) {
+            externalShareURL = ext
+        }
+        catalogStore.configureWorkspace(workspaceRoot)
         showNotice("已从工作区导入：预设 \(res.presets) 条、地图 \(res.maps) 条、点位 \(res.points) 条", isError: false)
     }
 
     func saveSettings() {
-        settings.bridgeURL = QagmBridgeClient.normalizeBaseURL(bridgeURL)
+        let normBridge = QagmBridgeClient.normalizeBaseURL(bridgeURL)
+        if !lastCombatBridgeURL.isEmpty && lastCombatBridgeURL != normBridge {
+            combatState = QagmCombatState()
+            combatStateLoaded = false
+            combatSyncedAt = nil
+            combatStatusHint = "地址已变化，请刷新状态"
+            combatStatusIsWarning = true
+        }
+        lastCombatBridgeURL = normBridge
+        settings.bridgeURL = normBridge
         settings.shareServerURL = QagmShareClient.normalize(shareURL)
         bridgeURL = settings.bridgeURL
         shareURL = settings.shareServerURL
         disk.saveSettings(settings)
+        catalogStore.updateSceneKey(bridgeURL: bridgeURL, status: status)
     }
 
     // MARK: Notice & Logging
@@ -2044,6 +2131,7 @@ final class QagmStore: ObservableObject {
                 bridgeURL = norm
                 status = st
                 isConnected = true
+                catalogStore.updateSceneKey(bridgeURL: norm, status: st)
                 saveSettings()
                 if !silent { showNotice("桥接连接正常：\(norm)", isError: false) }
                 return
@@ -2052,6 +2140,7 @@ final class QagmStore: ObservableObject {
 
         status = nil
         isConnected = false
+        catalogStore.updateSceneKey(bridgeURL: bridgeURL, status: nil)
         if !silent {
             showNotice("未检测到 Unity QAGM 桥接（本机 8790–8799 无监听；请切回 Unity 点一次 Play 或刷新脚本域后再探测）", isError: true)
         }
@@ -2062,15 +2151,18 @@ final class QagmStore: ObservableObject {
             let st = try await bridge.getStatus(baseURL: bridgeURL, probe: silent)
             status = st
             isConnected = st.running
+            catalogStore.updateSceneKey(bridgeURL: bridgeURL, status: st)
         } catch {
             if let found = await bridge.discoverBridge(preferredURL: bridgeURL) {
                 bridgeURL = found.url
                 status = found.status
                 isConnected = found.status.running
+                catalogStore.updateSceneKey(bridgeURL: found.url, status: found.status)
                 saveSettings()
             } else {
                 status = nil
                 isConnected = false
+                catalogStore.updateSceneKey(bridgeURL: bridgeURL, status: nil)
             }
         }
     }
@@ -2098,7 +2190,7 @@ final class QagmStore: ObservableObject {
             let resp = try await bridge.sendGm(baseURL: bridgeURL, kind: kind, command: cmd)
             let ok = resp.ok && resp.failCount == 0
             let note = ok
-                ? (kind == "server" ? "已发送至服务器" : "已执行")
+                ? (kind == "server" ? "已提交，结果以服务器为准" : "已执行")
                 : resp.effectiveError
             appendLog(kind: kind, ok: ok, command: cmd, message: note)
             if ok {
@@ -2114,6 +2206,79 @@ final class QagmStore: ObservableObject {
         } catch {
             appendLog(kind: kind, ok: false, command: cmd, message: error.localizedDescription)
             showNotice("发送失败：\(error.localizedDescription)", isError: true)
+            return false
+        }
+    }
+
+    /// 战斗属性修改强校验（CL 252198）：下发前实时复核 /status，防止切号/重连后误写到其他角色。
+    @discardableResult
+    func sendBattleAttrGuarded(attr: QagmBattleAttribute, value: Int32, expectedRoleRid: String) async -> Bool {
+        let cmd = "set_battle_attr \(attr.id) \(value)"
+        let addr = QagmBridgeClient.normalizeBaseURL(bridgeURL)
+        do {
+            let fresh = try await bridge.getStatus(baseURL: addr, probe: false)
+            guard fresh.isConnected, !fresh.roleRid.isEmpty, fresh.roleRid == expectedRoleRid else {
+                let msg = "连接或当前角色已变化（期望 RID \(expectedRoleRid)，实际 \(fresh.roleRid.isEmpty ? "离线" : fresh.roleRid)），未发送属性指令"
+                appendLog(kind: "server", ok: false, command: cmd, message: msg)
+                showNotice(msg, isError: true)
+                return false
+            }
+            return await sendSingleGm(kind: "server", command: cmd)
+        } catch {
+            let msg = "下发前核验 /status 失败，已取消发送：\(error.localizedDescription)"
+            appendLog(kind: "server", ok: false, command: cmd, message: msg)
+            showNotice(msg, isError: true)
+            return false
+        }
+    }
+
+    /// 客户端战斗开关/倍率强回读校验（CL 252198）：下发后立刻回读 /combat_state 核对真实值与目标值一致。
+    @discardableResult
+    func sendCombatClientVerified(field: String, expected: Double, command: String) async -> Bool {
+        let addr = QagmBridgeClient.normalizeBaseURL(bridgeURL)
+        combatStatusHint = "正在提交 · \(command)"
+        combatStatusIsWarning = false
+        do {
+            let resp = try await bridge.sendGm(baseURL: addr, kind: "client", command: command)
+            guard resp.ok && resp.failCount == 0 else {
+                let err = resp.effectiveError
+                combatStatusHint = "未确认 · \(err)"
+                combatStatusIsWarning = true
+                appendLog(kind: "client", ok: false, command: command, message: err)
+                showNotice(err, isError: true)
+                return false
+            }
+            let st = try await bridge.getCombatState(baseURL: addr)
+            combatState = st
+            combatStateLoaded = st.ok
+            combatSyncedAt = Date()
+            guard let actual = st.numericValue(for: field) else {
+                let msg = "已发送，但客户端未返回字段 \(field)，请核对游戏版本"
+                combatStatusHint = msg
+                combatStatusIsWarning = true
+                appendLog(kind: "client", ok: false, command: command, message: msg)
+                showNotice(msg, isError: true)
+                return false
+            }
+            if abs(actual - expected) > 1e-4 {
+                let msg = "回读偏差：请求 \(expected)，客户端回读 \(actual)"
+                combatStatusHint = msg
+                combatStatusIsWarning = true
+                appendLog(kind: "client", ok: false, command: command, message: msg)
+                showNotice(msg, isError: true)
+                return false
+            }
+            let okMsg = "客户端已确认 · \(command)"
+            combatStatusHint = okMsg
+            combatStatusIsWarning = false
+            appendLog(kind: "client", ok: true, command: command, message: okMsg)
+            return true
+        } catch {
+            let msg = "回读确认失败：\(error.localizedDescription)"
+            combatStatusHint = msg
+            combatStatusIsWarning = true
+            appendLog(kind: "client", ok: false, command: command, message: msg)
+            showNotice(msg, isError: true)
             return false
         }
     }
@@ -2138,7 +2303,7 @@ final class QagmStore: ObservableObject {
                 let resp = try await bridge.sendGm(baseURL: bridgeURL, kind: item.kind, command: item.command)
                 if resp.ok && resp.failCount == 0 {
                     okCount += 1
-                    appendLog(kind: item.kind, ok: true, command: item.command, message: item.kind == "server" ? "已发送" : "已执行")
+                    appendLog(kind: item.kind, ok: true, command: item.command, message: item.kind == "server" ? "已提交，结果以服务器为准" : "已执行")
                 } else {
                     failCount += 1
                     appendLog(kind: item.kind, ok: false, command: item.command, message: resp.effectiveError)
@@ -2154,12 +2319,27 @@ final class QagmStore: ObservableObject {
         return (okCount, failCount)
     }
 
-    // MARK: ShareServer Sync
+    // MARK: ShareServer Sync (with silent share_url_external fallback)
+
+    private func withShareFallback<T>(_ work: (String) async throws -> T) async throws -> T {
+        do {
+            return try await work(shareURL)
+        } catch let firstErr {
+            let ext = QagmShareClient.normalize(externalShareURL)
+            guard !ext.isEmpty, ext != QagmShareClient.normalize(shareURL) else { throw firstErr }
+            let result = try await work(ext)
+            shareURL = ext
+            settings.shareServerURL = ext
+            disk.saveSettings(settings)
+            appendLog(kind: "share", ok: true, command: "fallback", message: "主地址不可达，已静默切换至外网备用地址 \(ext)")
+            return result
+        }
+    }
 
     func testShareServer() async {
         saveSettings()
         do {
-            _ = try await share.testHealth(baseURL: shareURL)
+            _ = try await withShareFallback { url in try await self.share.testHealth(baseURL: url) }
             shareOnline = true
             showNotice("云端洞府连接正常：\(shareURL)", isError: false)
         } catch {
@@ -2170,7 +2350,7 @@ final class QagmStore: ObservableObject {
 
     func refreshComplexPresetsFromCloud() async {
         do {
-            let items = try await share.fetchComplexPresets(baseURL: shareURL)
+            let items = try await withShareFallback { url in try await self.share.fetchComplexPresets(baseURL: url) }
             complexPresets = items
             disk.savePresets(items)
             shareOnline = true
@@ -2315,10 +2495,24 @@ final class QagmStore: ObservableObject {
     // MARK: Combat & Battle State
 
     func syncCombatState() async {
-        guard isConnected else { return }
-        if let st = try? await bridge.getCombatState(baseURL: bridgeURL) {
+        guard isConnected else {
+            combatStateLoaded = false
+            combatStatusHint = "状态未知 · 未连接客户端"
+            combatStatusIsWarning = true
+            return
+        }
+        do {
+            let st = try await bridge.getCombatState(baseURL: bridgeURL)
             combatState = st
+            combatStateLoaded = st.ok
             combatSyncedAt = Date()
+            combatStatusHint = st.ok ? "已读取客户端状态 · \(Self.timeFmt.string(from: Date()))" : "状态未知 · 客户端返回 ok=false"
+            combatStatusIsWarning = !st.ok
+        } catch {
+            combatState = QagmCombatState()
+            combatStateLoaded = false
+            combatStatusHint = "状态未知 · \(error.localizedDescription)"
+            combatStatusIsWarning = true
         }
     }
 

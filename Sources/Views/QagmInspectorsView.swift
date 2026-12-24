@@ -48,6 +48,8 @@ struct QagmNpcWorkspace: View {
     @State private var ittnExecutorTid = ""
     @State private var ittnKvArgs = ""
     @State private var ittnTreeId = ""
+    @State private var confirmDeprecatedTree = false
+    @State private var pendingDeprecatedTreeCmd = ""
 
     private var filteredTemplates: [QagmNpcTemplate] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -232,13 +234,17 @@ struct QagmNpcWorkspace: View {
                                 _ = await store.sendSingleGm(kind: "server", command: "unit_dead_injured \(det.rid) \(det.rid)")
                             }
                             npcActionBtn("复活") {
-                                _ = await store.sendSingleGm(kind: "server", command: "unit_dead_force_revive \(det.rid)")
+                                _ = await store.sendSingleGm(kind: "server", command: "unit_rebirth \(det.rid)")
                             }
                             npcActionBtn("自杀") {
                                 _ = await store.sendSingleGm(kind: "server", command: "suicide")
                             }
                             npcActionBtn("刷新门派任务") {
-                                _ = await store.sendSingleGm(kind: "server", command: "sect_get_npc_task \(det.rid)")
+                                guard det.tid > 0 else {
+                                    store.showNotice("该 NPC 无有效配置 TID（tid=\(det.tid)），无法发送 sect_get_npc_task", isError: true)
+                                    return
+                                }
+                                _ = await store.sendSingleGm(kind: "server", command: "sect_get_npc_task \(det.tid)")
                             }
                         }
                     }
@@ -576,16 +582,28 @@ struct QagmNpcWorkspace: View {
                     Spacer()
                     Button("关闭") { modalKind = nil }
                     Button("下发") {
-                        let cmd = ittnMode == "kv"
-                            ? "editor_ai_instruct_unit_kv \(rid) \(ittnExecutorTid) \(ittnKvArgs)"
-                            : "editor_ai_instruct_tree \(rid) \(ittnTreeId)"
-                        Task { _ = await store.sendSingleGm(kind: "server", command: cmd) }
+                        if ittnMode == "kv" {
+                            let cmd = "editor_ai_instruct_unit_kv \(rid) \(ittnExecutorTid) \(ittnKvArgs)"
+                            Task { _ = await store.sendSingleGm(kind: "server", command: cmd) }
+                        } else {
+                            pendingDeprecatedTreeCmd = "editor_ai_instruct_tree \(rid) \(ittnTreeId)"
+                            confirmDeprecatedTree = true
+                        }
                     }
                     .buttonStyle(HIGProminentButtonStyle())
                 }
+                .alert("确认下发已废弃指令 editor_ai_instruct_tree？", isPresented: $confirmDeprecatedTree) {
+                    Button("仍要发送", role: .destructive) {
+                        let cmd = pendingDeprecatedTreeCmd
+                        Task { _ = await store.sendSingleGm(kind: "server", command: cmd) }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("editor_ai_instruct_tree 已不在现服 GM 目录中，且参数存在歧义。确定要发送：\n\(pendingDeprecatedTreeCmd)")
+                }
             case .sect:
                 Text("门派任务 GM 说明").font(.system(size: 14, weight: .semibold))
-                Text("常用命令：\n• 刷新单个 NPC 门派任务：sect_get_npc_task <npc_rid>\n• 添加门派任务：sect_add_task <参数>")
+                Text("常用命令：\n• 刷新单个 NPC 门派任务：sect_get_npc_task <npc_tid>（注意：参数为配置 TID，非实例 RID）\n• 添加门派任务：sect_add_task <参数>")
                     .font(Theme.mono)
                     .textSelection(.enabled)
                 HStack {
@@ -599,21 +617,31 @@ struct QagmNpcWorkspace: View {
     }
 }
 
-// MARK: - Mission Debugger Workspace (600ms Live + Real-Complete + Skip CS)
+// MARK: - Mission Debugger Workspace (600ms Live + Real-Complete + Skip CS + Catalog + AutoRun)
 
 struct QagmMissionWorkspace: View {
     @ObservedObject var store: QagmStore
+    @ObservedObject var autoRun: QagmMissionAutoRunController
+    let workspaceRoot: String
 
     @State private var filterText = ""
     @State private var lockCurrent = true
     @State private var expandAllSteps = false
     @State private var showQuestGmPopover = false
+    @State private var showMissionCatalogSheet = false
 
     // Quest GM popover inputs
     @State private var questId = ""
     @State private var commitSuccess = true
     @State private var stepSuccess = true
+    @State private var confirmResetSingle = false
+    @State private var pendingResetSingleId = ""
     @State private var confirmResetAll = false
+    @State private var confirmEndAutoRun = false
+
+    private var selectedMissionItem: QagmMissionListItem? {
+        store.missionList?.items.first(where: { $0.id == store.missionSelectedKey })
+    }
 
     private var filteredMissions: [QagmMissionListItem] {
         let items = store.missionList?.items ?? []
@@ -649,6 +677,16 @@ struct QagmMissionWorkspace: View {
                 .controlSize(.small)
 
                 Spacer()
+
+                Button {
+                    if autoRun.catalog == nil {
+                        autoRun.loadCatalog(workspaceRoot: workspaceRoot, checkP4: true)
+                    }
+                    showMissionCatalogSheet = true
+                } label: {
+                    Label("任务目录", systemImage: "books.vertical")
+                }
+                .controlSize(.small)
 
                 Button {
                     showQuestGmPopover.toggle()
@@ -693,8 +731,10 @@ struct QagmMissionWorkspace: View {
                 }
                 .frame(minWidth: 230, idealWidth: 270, maxWidth: 340)
 
-                // Right: RC & CS Control Strip + Steps + Event Logs
+                // Right: AutoRun Strip + RC & CS Control Strip + Steps + Event Logs
                 VStack(spacing: 0) {
+                    autoRunControlStrip
+                    Divider()
                     realCompleteAndCutsceneStrip
                     Divider()
 
@@ -734,6 +774,15 @@ struct QagmMissionWorkspace: View {
                 }
             }
         }
+        .alert("确认重置单个任务 \(pendingResetSingleId)？", isPresented: $confirmResetSingle) {
+            Button("确认重置 (rq)", role: .destructive) {
+                let id = pendingResetSingleId
+                Task { _ = await store.sendSingleGm(kind: "server", command: "rq \(id)") }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将发送 rq \(pendingResetSingleId) 重置该单个任务（已修复旧版误发 quest_reset 清空全任务的问题）。")
+        }
         .alert("确认重置全部任务？", isPresented: $confirmResetAll) {
             Button("确认重置", role: .destructive) {
                 Task { _ = await store.sendSingleGm(kind: "server", command: "quest_reset_all") }
@@ -742,8 +791,110 @@ struct QagmMissionWorkspace: View {
         } message: {
             Text("将发送 quest_reset_all 清除当前角色所有任务状态。")
         }
-        .onAppear { store.startMissionPolling() }
-        .onDisappear { store.stopMissionPolling() }
+        .alert("结束自动跑测并清除本机断点？", isPresented: $confirmEndAutoRun) {
+            Button("结束并清除断点", role: .destructive) {
+                autoRun.clearCheckpoint(message: "已结束自动跑测")
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("仅清除本机断点记录，不会影响游戏内已完成进度。")
+        }
+        .sheet(isPresented: $showMissionCatalogSheet) {
+            QagmMissionCatalogSheet(autoRun: autoRun, workspaceRoot: workspaceRoot) { pickedId in
+                autoRun.goalInput = "\(pickedId)"
+                showMissionCatalogSheet = false
+            }
+        }
+        .onAppear {
+            store.startMissionPolling()
+            if autoRun.catalog == nil && !workspaceRoot.isEmpty {
+                autoRun.loadCatalog(workspaceRoot: workspaceRoot, checkP4: false)
+            }
+        }
+        .onDisappear {
+            autoRun.pause(reason: "离开任务调试，已自动暂停并保留断点", store: store)
+            store.stopMissionPolling()
+        }
+    }
+
+    private var autoRunControlStrip: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("自动跑测（组/子 ID）")
+                    .font(.system(size: 11, weight: .semibold))
+                TextField("目标组或子 ID", text: $autoRun.goalInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(Theme.mono)
+                    .frame(width: 110)
+                    .disabled(autoRun.isRunning || autoRun.savedCheckpoint != nil)
+
+                Button("选目录…") {
+                    if autoRun.catalog == nil || autoRun.catalog?.p4Checked == false {
+                        autoRun.loadCatalog(workspaceRoot: workspaceRoot, checkP4: true)
+                    }
+                    showMissionCatalogSheet = true
+                }
+                .controlSize(.small)
+                .disabled(autoRun.isRunning || autoRun.savedCheckpoint != nil)
+
+                Picker("推进间隔", selection: $autoRun.delaySeconds) {
+                    ForEach(0...30, id: \.self) { s in
+                        Text("\(s) 秒").tag(s)
+                    }
+                }
+                .frame(width: 122)
+                .controlSize(.small)
+                .disabled(autoRun.isRunning)
+
+                Toggle("跳过剧情", isOn: $autoRun.skipCutscene)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                    .disabled(autoRun.isRunning)
+
+                Spacer()
+
+                Button(autoRun.isRunning ? "运行中…" : (autoRun.savedCheckpoint != nil ? "断点续跑" : "开始")) {
+                    autoRun.start(store: store, selectedMission: selectedMissionItem)
+                }
+                .buttonStyle(HIGProminentButtonStyle())
+                .controlSize(.small)
+                .disabled(autoRun.isRunning)
+
+                Button("暂停跑测") {
+                    autoRun.pause(reason: "已手动暂停", store: store)
+                }
+                .controlSize(.small)
+                .disabled(!autoRun.isRunning)
+
+                Button("结束") {
+                    if autoRun.isRunning {
+                        autoRun.pause(reason: "暂停等待确认，取消后可续跑", store: store)
+                    }
+                    confirmEndAutoRun = true
+                }
+                .controlSize(.small)
+                .disabled(!autoRun.isRunning && autoRun.savedCheckpoint == nil)
+            }
+
+            HStack(spacing: 8) {
+                StatusDot(on: autoRun.isRunning, size: 6, pulsing: autoRun.isRunning)
+                Text(autoRun.statusText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(autoRun.statusIsWarning ? Color.orange : Color.secondary)
+                    .lineLimit(1)
+                    .help(autoRun.statusText)
+                Spacer()
+                if let cat = autoRun.catalog {
+                    Text(cat.summary)
+                        .font(Theme.monoSmall)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Theme.headerBackground.opacity(0.8))
     }
 
     @ViewBuilder
@@ -887,8 +1038,15 @@ struct QagmMissionWorkspace: View {
                     Task { _ = await store.sendSingleGm(kind: "server", command: "quest_accept \(questId)") }
                 }
                 .controlSize(.small)
-                Button("重置 quest_reset") {
-                    Task { _ = await store.sendSingleGm(kind: "server", command: "quest_reset \(questId)") }
+                Button("重置单任务 (rq)…") {
+                    let trimmed = questId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, Int(trimmed) != nil else {
+                        store.showNotice("请先输入要重置的单个任务 ID（数字）", isError: true)
+                        return
+                    }
+                    pendingResetSingleId = trimmed
+                    showQuestGmPopover = false
+                    confirmResetSingle = true
                 }
                 .controlSize(.small)
             }
@@ -916,5 +1074,133 @@ struct QagmMissionWorkspace: View {
         }
         .padding(14)
         .frame(width: 340)
+    }
+}
+
+// MARK: - 任务目录选择弹窗（支持组 ID 或具体步骤子 ID 一键选为跑测目标）
+
+private struct QagmMissionCatalogSheet: View {
+    @ObservedObject var autoRun: QagmMissionAutoRunController
+    let workspaceRoot: String
+    let onPick: (Int) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var searchText: String = ""
+    @State private var selectedEntryId: Int? = nil
+    @State private var selectedStepId: Int = 0   // 0 = entire group
+
+    private var filteredRows: [QagmMissionCatalogEntry] {
+        (autoRun.catalog?.rows ?? []).filter { $0.matches(searchText) }
+    }
+
+    private var selectedEntry: QagmMissionCatalogEntry? {
+        filteredRows.first { $0.id == selectedEntryId }
+            ?? autoRun.catalog?.rows.first { $0.id == selectedEntryId }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("任务目录（authored-json + 只读 P4 版本核验）")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Button {
+                    autoRun.loadCatalog(workspaceRoot: workspaceRoot, checkP4: true)
+                } label: {
+                    if autoRun.loadingCatalog {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("刷新并核验 P4", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11))
+                    }
+                }
+                .controlSize(.small)
+                .disabled(autoRun.loadingCatalog)
+            }
+
+            if let cat = autoRun.catalog {
+                Text(cat.summary)
+                    .font(Theme.monoSmall)
+                    .foregroundStyle(cat.p4Blocked || cat.pendingCount > 0 ? Color.orange : Color.secondary)
+            }
+
+            TextField("按任务组 ID / 名称 / 类型 / 子步骤 ID 或描述搜索…", text: $searchText)
+                .textFieldStyle(.roundedBorder)
+
+            HSplitView {
+                List(filteredRows, selection: $selectedEntryId) { entry in
+                    HStack(spacing: 6) {
+                        Text("\(entry.id)")
+                            .font(Theme.monoSmall)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 58, alignment: .leading)
+                        Pill(text: entry.kind, color: entry.isTemplate ? .purple : .blue)
+                        Text(entry.name.isEmpty ? "（无标题）" : entry.name)
+                            .font(.system(size: 11.5))
+                            .lineLimit(1)
+                        Spacer()
+                        Text(entry.version)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(entry.version == "一致" ? Color.green : Color.secondary)
+                    }
+                    .tag(entry.id)
+                }
+                .listStyle(.inset)
+                .frame(minWidth: 320, idealWidth: 360)
+                .onChange(of: selectedEntryId) { _, _ in selectedStepId = 0 }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    if let entry = selectedEntry {
+                        Text("\(entry.id) · \(entry.name)")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("共 \(entry.steps.count) 个步骤 · 可选定整组（接取即停）或具体子 ID（到达该步即停）")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+
+                        List {
+                            HStack {
+                                Image(systemName: selectedStepId == 0 ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(selectedStepId == 0 ? Color.accentColor : Color.secondary)
+                                Text("整个任务组 \(entry.id)（接取即停）")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture { selectedStepId = 0 }
+
+                            ForEach(entry.steps) { st in
+                                HStack {
+                                    Image(systemName: selectedStepId == st.id ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(selectedStepId == st.id ? Color.accentColor : Color.secondary)
+                                    Text(st.text)
+                                        .font(Theme.monoSmall)
+                                        .lineLimit(2)
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture { selectedStepId = st.id }
+                            }
+                        }
+                        .listStyle(.inset)
+                    } else {
+                        HIGEmptyState(icon: "arrow.left", title: "在左侧选择任务组", caption: "查看步骤清单并选为自动跑测目标。")
+                    }
+                }
+                .padding(.leading, 8)
+                .frame(minWidth: 260)
+            }
+            .frame(height: 330)
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button(selectedStepId > 0 ? "选定子 ID \(selectedStepId)" : "选定任务组") {
+                    guard let entry = selectedEntry else { return }
+                    onPick(selectedStepId > 0 ? selectedStepId : entry.id)
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(selectedEntry == nil || selectedEntry?.isTemplate == true)
+            }
+        }
+        .padding(18)
+        .frame(width: 700)
     }
 }

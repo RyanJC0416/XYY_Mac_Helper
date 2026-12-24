@@ -294,10 +294,26 @@ struct PerforceSettings: View {
     @EnvironmentObject var state: AppState
     @State private var showNewCL = false
     @State private var newCLDescription = "[Mac 适配] XYY_Mac_Helper"
+    @State private var manualClientEntry = false
+
+    private var selectedClientInfo: P4ClientInfo? {
+        state.p4Clients.first { $0.name.caseInsensitiveCompare(state.p4Client) == .orderedSame }
+    }
+
+    private var suggestedUnityPath: String? {
+        guard let info = selectedClientInfo, info.isLocalHost, !info.root.isEmpty else { return nil }
+        let candidate = (info.root as NSString).appendingPathComponent("client/unity")
+        guard FileManager.default.fileExists(atPath: (candidate as NSString).appendingPathComponent("Assets")) else {
+            return nil
+        }
+        let cur = URL(fileURLWithPath: state.unityProjectPath).standardizedFileURL.path
+        let cand = URL(fileURLWithPath: candidate).standardizedFileURL.path
+        return cur == cand ? nil : cand
+    }
 
     var body: some View {
         Card(title: "连接", icon: "network") {
-            MiniButton(icon: "arrow.clockwise", help: "重新读取") { state.refreshP4() }
+            MiniButton(icon: "arrow.clockwise", help: "重新读取") { state.refreshP4(forceClients: true) }
         } content: {
             PathRow(label: "p4 程序", path: $state.p4Binary, kind: .file,
                     placeholder: P4Runtime.bundledBinaryPath() != nil ? "留空即使用 App 内置 p4（免外部安装）" : "/usr/local/bin/p4")
@@ -315,7 +331,7 @@ struct PerforceSettings: View {
                 }
             }
             field("服务器", text: $state.p4Port, placeholder: "host:1666")
-            field("Workspace", text: $state.p4Client, placeholder: "MyMacWorkspace")
+            workspacePickerRow
             field("用户", text: $state.p4User, placeholder: "P4 用户名")
             HStack(spacing: 8) {
                 label("密码")
@@ -371,6 +387,131 @@ struct PerforceSettings: View {
             }
         }
         .sheet(isPresented: $showNewCL) { newCLSheet }
+        .onAppear {
+            if state.p4Clients.isEmpty && !state.p4ClientsLoading {
+                state.refreshP4Clients(force: false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var workspacePickerRow: some View {
+        let localClients = state.p4Clients.filter(\.isLocalHost)
+        let remoteClients = state.p4Clients.filter { !$0.isLocalHost }
+        let usePicker = !manualClientEntry && !state.p4Clients.isEmpty
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                label("Workspace")
+                if usePicker {
+                    Picker("", selection: Binding(
+                        get: { state.p4Client },
+                        set: { newVal in
+                            if newVal == "__manual__" {
+                                manualClientEntry = true
+                            } else {
+                                state.p4Client = newVal
+                                state.refreshP4(forceClients: false)
+                            }
+                        }
+                    )) {
+                        if state.p4Client.isEmpty {
+                            Text("（请选择 Workspace）").tag("")
+                        } else if !state.p4Clients.contains(where: { $0.name == state.p4Client }) {
+                            Text("\(state.p4Client)（当前值）").tag(state.p4Client)
+                        }
+                        if !localClients.isEmpty {
+                            Section("本机 Workspace") {
+                                ForEach(localClients) { item in
+                                    Text(item.pickerLabel).tag(item.name)
+                                }
+                            }
+                        }
+                        if !remoteClients.isEmpty {
+                            Section("其他机器 Workspace") {
+                                ForEach(remoteClients) { item in
+                                    Text(item.pickerLabel).tag(item.name)
+                                }
+                            }
+                        }
+                        Divider()
+                        Text("手动输入其他名称…").tag("__manual__")
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity)
+                } else {
+                    TextField("MyMacWorkspace", text: $state.p4Client)
+                        .font(Theme.mono)
+                        .textFieldStyle(.roundedBorder)
+                    if !state.p4Clients.isEmpty {
+                        Button("下拉选择") { manualClientEntry = false }
+                            .controlSize(.small)
+                            .fixedSize()
+                    }
+                }
+
+                Button {
+                    state.refreshP4Clients(force: true)
+                } label: {
+                    if state.p4ClientsLoading {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11))
+                    }
+                }
+                .controlSize(.small)
+                .help("刷新当前用户名下的 Perforce Workspace 列表")
+                .disabled(state.p4ClientsLoading)
+            }
+
+            if let info = selectedClientInfo {
+                HStack(spacing: 6) {
+                    Spacer().frame(width: 96)
+                    Pill(text: info.streamShort, color: .blue)
+                    Pill(
+                        text: info.isLocalHost ? "本机" : (info.host.isEmpty ? "跨机" : info.host),
+                        color: info.isLocalHost ? .green : .orange
+                    )
+                    Text(Theme.shortenPath(info.root, keep: 3))
+                        .font(Theme.monoSmall)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(info.root)
+                    Spacer()
+                }
+            } else if let cErr = state.p4ClientsError, !cErr.isEmpty {
+                HStack(spacing: 6) {
+                    Spacer().frame(width: 96)
+                    Text("拉取列表失败（已回退手填）：\(cErr)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                    Spacer()
+                }
+            }
+
+            if let unityCand = suggestedUnityPath {
+                HStack(spacing: 8) {
+                    Spacer().frame(width: 96)
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.blue)
+                    Text("检测到该 Workspace 下有 Unity 工程：\(Theme.shortenPath(unityCand, keep: 3))")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("同步 Unity 路径") {
+                        state.unityProjectPath = unityCand
+                        state.refreshInjector()
+                    }
+                    .controlSize(.mini)
+                    .fixedSize()
+                }
+            }
+        }
     }
 
     private func label(_ t: String) -> some View {

@@ -31,6 +31,7 @@ private struct QagmFloatWindowAccessor: NSViewRepresentable {
 
 enum QagmModuleTab: String, CaseIterable, Identifiable, Hashable {
     case gm = "GM 指令"
+    case catalog = "GM 目录"
     case combat = "战斗调试"
     case npc = "NPC 调试"
     case mission = "任务调试"
@@ -75,6 +76,7 @@ private struct QagmContentView: View {
     let onOpenFloat: () -> Void
     @State private var visitedTabs: Set<QagmModuleTab> = [.gm]
     @State private var hasStartedSession: Bool = false
+    @State private var focusCatalogSearchToken: Int = 0
 
     private var connectionSubtitle: String {
         guard let st = store.status, st.running else {
@@ -210,10 +212,40 @@ private struct QagmContentView: View {
         }
         .background(Theme.canvasBackground)
         .background(
-            Group {
+            ZStack {
                 if isFloatingWindow {
                     QagmFloatWindowAccessor(alwaysOnTop: store.settings.alwaysOnTop)
                 }
+                // macOS 快捷键（避免与侧栏 ⌘1-⌘7 冲突）：⌘K 搜索目录、⌘L 折叠日志、⌃1 战斗调试、⌃2 任务调试
+                Group {
+                    Button("") {
+                        activeTab = .catalog
+                        visitedTabs.insert(.catalog)
+                        focusCatalogSearchToken &+= 1
+                    }
+                    .keyboardShortcut("k", modifiers: .command)
+
+                    Button("") {
+                        store.settings.showLogDrawer.toggle()
+                        store.saveSettings()
+                    }
+                    .keyboardShortcut("l", modifiers: .command)
+
+                    Button("") {
+                        activeTab = .combat
+                        visitedTabs.insert(.combat)
+                    }
+                    .keyboardShortcut("1", modifiers: .control)
+
+                    Button("") {
+                        activeTab = .mission
+                        visitedTabs.insert(.mission)
+                    }
+                    .keyboardShortcut("2", modifiers: .control)
+                }
+                .opacity(0.001)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
             }
         )
         .onAppear {
@@ -254,9 +286,10 @@ private struct QagmContentView: View {
     private func qagmTabView(for tab: QagmModuleTab) -> some View {
         switch tab {
         case .gm: QagmGmWorkspace(store: store)
-        case .combat: QagmCombatWorkspace(store: store)
+        case .catalog: QagmCatalogWorkspace(store: store, catalog: store.catalogStore, workspaceRoot: workspaceRoot, focusSearchToken: $focusCatalogSearchToken)
+        case .combat: QagmCombatWorkspace(store: store, catalog: store.catalogStore, workspaceRoot: workspaceRoot)
         case .npc: QagmNpcWorkspace(store: store)
-        case .mission: QagmMissionWorkspace(store: store)
+        case .mission: QagmMissionWorkspace(store: store, autoRun: store.missionAutoRun, workspaceRoot: workspaceRoot)
         case .teleport: QagmTeleportWorkspace(store: store)
         case .monitor: QagmMonitorWorkspace(store: store)
         case .env: QagmEnvWorkspace(store: store)
@@ -684,24 +717,55 @@ private struct QagmGmWorkspace: View {
     }
 }
 
-// MARK: - 2. 战斗调试工作区（合并 9 项开关/倍率 + /battle/state 实时诊断）
+// MARK: - 2. 战斗调试工作区（回读强校验 + set_battle_attr + /battle/state 实时诊断）
 
 private struct QagmCombatWorkspace: View {
     @ObservedObject var store: QagmStore
-    @State private var speedInput: String = "1.0"
-    @State private var damageInput: String = "1.0"
+    @ObservedObject var catalog: QagmCatalogStore
+    let workspaceRoot: String
+    @State private var speedInput: String = ""
+    @State private var damageInput: String = ""
     @State private var battleRidInput: String = ""
+
+    // 战斗属性设置 (set_battle_attr, CL 252198)
+    @State private var attrSearchText: String = ""
+    @State private var selectedAttrId: Int? = nil
+    @State private var attrValueInput: String = ""
+    @State private var confirmBattleAttr: Bool = false
 
     private let speedPresets: [Double] = [0.5, 1.0, 1.5, 2.0, 3.0, 5.0]
     private let damagePresets: [Double] = [0.0, 0.5, 1.0, 2.0, 5.0, 10.0]
+
+    private var filteredBattleAttrs: [QagmBattleAttribute] {
+        let q = QagmSearch(attrSearchText, minimumLength: 2)
+        return q.rank(catalog.battleAttributes) { attr in
+            if q.isExact("\(attr.id)") || q.isExact(attr.label) { return Int.max }
+            return q.score(fields: [attr.label, "\(attr.id)"])
+        }
+    }
+
+    private var selectedBattleAttr: QagmBattleAttribute? {
+        catalog.battleAttributes.first { $0.id == selectedAttrId }
+    }
+
+    private var parsedBattleAttrInt32: Int32? {
+        Int32(attrValueInput.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var battleAttrPreviewCommand: String? {
+        guard let attr = selectedBattleAttr, let val = parsedBattleAttrInt32 else { return nil }
+        return "set_battle_attr \(attr.id) \(val)"
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Metric.gap) {
                 HStack(spacing: 8) {
-                    Text("战斗与性能开关通过 client/server GM 实时下发，并与 Unity /combat_state 双向同步。")
+                    StatusDot(on: store.combatStateLoaded && !store.combatStatusIsWarning, size: 6)
+                    Text(store.combatStatusHint)
                         .font(Theme.TypeStyle.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(store.combatStatusIsWarning ? Color.orange : Color.secondary)
+                        .lineLimit(1)
                     Spacer()
                     if let synced = store.combatSyncedAt {
                         Text("同步于 \(Self.fmt.string(from: synced))")
@@ -711,8 +775,12 @@ private struct QagmCombatWorkspace: View {
                     Button("从 Unity 同步状态") {
                         Task {
                             await store.syncCombatState()
-                            speedInput = String(format: "%.2g", store.combatState.speedRatio)
-                            damageInput = String(format: "%.2g", store.combatState.damageRatio)
+                            if store.combatState.isKnown("speedRatio") {
+                                speedInput = String(format: "%.2g", store.combatState.speedRatio)
+                            }
+                            if store.combatState.isKnown("damageRatio") {
+                                damageInput = String(format: "%.2g", store.combatState.damageRatio)
+                            }
                         }
                     }
                     .controlSize(.small)
@@ -720,9 +788,15 @@ private struct QagmCombatWorkspace: View {
 
                 // Speed & Damage Ratios
                 HStack(alignment: .top, spacing: Theme.Metric.gap) {
-                    Card(title: "移动速度调整", icon: "figure.run") {
+                    Card(
+                        title: "移动速度调整",
+                        icon: "figure.run",
+                        subtitle: store.combatState.isKnown("speedRatio")
+                            ? "当前 \(String(format: "%.2g×", store.combatState.speedRatio))"
+                            : "未读取"
+                    ) {
                         HStack(spacing: 6) {
-                            TextField("1.0", text: $speedInput)
+                            TextField("0~10", text: $speedInput)
                                 .textFieldStyle(.roundedBorder)
                                 .font(Theme.mono)
                                 .frame(width: 72)
@@ -738,7 +812,7 @@ private struct QagmCombatWorkspace: View {
                         }
                         HStack(spacing: 4) {
                             ForEach(speedPresets, id: \.self) { v in
-                                let active = abs(store.combatState.speedRatio - v) < 0.01
+                                let active = store.combatState.isKnown("speedRatio") && abs(store.combatState.speedRatio - v) < 0.01
                                 Button("\(String(format: "%.1gx", v))") {
                                     speedInput = String(format: "%.2g", v)
                                     applySpeed(speedInput)
@@ -750,9 +824,15 @@ private struct QagmCombatWorkspace: View {
                         }
                     }
 
-                    Card(title: "玩家伤害倍数", icon: "bolt.fill") {
+                    Card(
+                        title: "玩家伤害倍数",
+                        icon: "bolt.fill",
+                        subtitle: store.combatState.isKnown("damageRatio")
+                            ? "当前 \(String(format: "%.2g×", store.combatState.damageRatio))"
+                            : "未读取"
+                    ) {
                         HStack(spacing: 6) {
-                            TextField("1.0", text: $damageInput)
+                            TextField("0~100", text: $damageInput)
                                 .textFieldStyle(.roundedBorder)
                                 .font(Theme.mono)
                                 .frame(width: 72)
@@ -768,7 +848,7 @@ private struct QagmCombatWorkspace: View {
                         }
                         HStack(spacing: 4) {
                             ForEach(damagePresets, id: \.self) { v in
-                                let active = abs(store.combatState.damageRatio - v) < 0.01
+                                let active = store.combatState.isKnown("damageRatio") && abs(store.combatState.damageRatio - v) < 0.01
                                 Button("\(String(format: "%.1gx", v))") {
                                     damageInput = String(format: "%.2g", v)
                                     applyDamage(damageInput)
@@ -784,20 +864,20 @@ private struct QagmCombatWorkspace: View {
                 // Toggles Grid
                 HStack(alignment: .top, spacing: Theme.Metric.gap) {
                     Card(title: "战斗核心开关", icon: "shield.fill") {
-                        combatToggleRow("主角无敌", subtitle: "set_player_invincible", value: store.combatState.playerInvincible) { on in
-                            await sendToggle("client", "set_player_invincible \(on ? 1 : 0)")
+                        combatToggleRow("主角无敌", subtitle: "set_player_invincible", fieldKey: "playerInvincible", value: store.combatState.playerInvincible) { on in
+                            await sendToggle("playerInvincible", "set_player_invincible", on)
                         }
                         Divider()
-                        combatToggleRow("伤害跳字", subtitle: "set_damage_numbers", value: store.combatState.damageNumbers) { on in
-                            await sendToggle("client", "set_damage_numbers \(on ? 1 : 0)")
+                        combatToggleRow("伤害跳字", subtitle: "set_damage_numbers", fieldKey: "damageNumbers", value: store.combatState.damageNumbers) { on in
+                            await sendToggle("damageNumbers", "set_damage_numbers", on)
                         }
                         Divider()
-                        combatToggleRow("NPC AI 开关", subtitle: "跨登录/切图保持生效", value: store.combatState.clientAi) { on in
-                            await sendToggle("client", "set_client_ai \(on ? 1 : 0)")
+                        combatToggleRow("NPC AI 开关", subtitle: "跨登录/切图保持生效", fieldKey: "clientAi", value: store.combatState.clientAi) { on in
+                            await sendToggle("clientAi", "set_client_ai", on)
                         }
                         Divider()
-                        combatToggleRow("运行时碰撞框 (Editor)", subtitle: "set_runtime_collision_wire", value: store.combatState.runtimeCollisionWire) { on in
-                            await sendToggle("client", "set_runtime_collision_wire \(on ? 1 : 0)")
+                        combatToggleRow("运行时碰撞框 (Editor)", subtitle: "set_runtime_collision_wire", fieldKey: "runtimeCollisionWire", value: store.combatState.runtimeCollisionWire) { on in
+                            await sendToggle("runtimeCollisionWire", "set_runtime_collision_wire", on)
                         }
                         Divider()
                         HIGSettingRow(icon: "clock.arrow.circlepath", iconColor: store.noCooldownOn ? .orange : .secondary,
@@ -829,31 +909,34 @@ private struct QagmCombatWorkspace: View {
                     }
 
                     Card(title: "无限资源 & 受击免疫", icon: "infinity") {
-                        combatToggleRow("无限 HP", subtitle: "set_infinite_hp", value: store.combatState.infiniteHp) { on in
-                            await sendToggle("client", "set_infinite_hp \(on ? 1 : 0)")
+                        combatToggleRow("无限 HP", subtitle: "set_infinite_hp", fieldKey: "infiniteHp", value: store.combatState.infiniteHp) { on in
+                            await sendToggle("infiniteHp", "set_infinite_hp", on)
                         }
                         Divider()
-                        combatToggleRow("无限神识 (MP)", subtitle: "set_infinite_mp", value: store.combatState.infiniteMp) { on in
-                            await sendToggle("client", "set_infinite_mp \(on ? 1 : 0)")
+                        combatToggleRow("无限神识 (MP)", subtitle: "set_infinite_mp", fieldKey: "infiniteMp", value: store.combatState.infiniteMp) { on in
+                            await sendToggle("infiniteMp", "set_infinite_mp", on)
                         }
                         Divider()
-                        combatToggleRow("无限灵力 (SP)", subtitle: "set_infinite_sp", value: store.combatState.infiniteSp) { on in
-                            await sendToggle("client", "set_infinite_sp \(on ? 1 : 0)")
+                        combatToggleRow("无限灵力 (SP)", subtitle: "set_infinite_sp", fieldKey: "infiniteSp", value: store.combatState.infiniteSp) { on in
+                            await sendToggle("infiniteSp", "set_infinite_sp", on)
                         }
                         Divider()
-                        combatToggleRow("无限精血", subtitle: "set_infinite_essence_blood", value: store.combatState.infiniteEssenceBlood) { on in
-                            await sendToggle("client", "set_infinite_essence_blood \(on ? 1 : 0)")
+                        combatToggleRow("无限精血", subtitle: "set_infinite_essence_blood", fieldKey: "infiniteEssenceBlood", value: store.combatState.infiniteEssenceBlood) { on in
+                            await sendToggle("infiniteEssenceBlood", "set_infinite_essence_blood", on)
                         }
                         Divider()
-                        combatToggleRow("受击动作免疫", subtitle: "set_hit_action_immune", value: store.combatState.hitActionImmune) { on in
-                            await sendToggle("client", "set_hit_action_immune \(on ? 1 : 0)")
+                        combatToggleRow("受击动作免疫", subtitle: "set_hit_action_immune", fieldKey: "hitActionImmune", value: store.combatState.hitActionImmune) { on in
+                            await sendToggle("hitActionImmune", "set_hit_action_immune", on)
                         }
                         Divider()
-                        combatToggleRow("受击位移免疫", subtitle: "set_hit_move_immune", value: store.combatState.hitMoveImmune) { on in
-                            await sendToggle("client", "set_hit_move_immune \(on ? 1 : 0)")
+                        combatToggleRow("受击位移免疫", subtitle: "set_hit_move_immune", fieldKey: "hitMoveImmune", value: store.combatState.hitMoveImmune) { on in
+                            await sendToggle("hitMoveImmune", "set_hit_move_immune", on)
                         }
                     }
                 }
+
+                // 战斗属性设置 (set_battle_attr, CL 252198)
+                battleAttributeCard
 
                 // Live Battle State Diagnostic (/battle/state)
                 Card(title: "实时战斗 / 行为树诊断 (/battle/state)", icon: "waveform.path.ecg") {
@@ -907,24 +990,157 @@ private struct QagmCombatWorkspace: View {
             .padding(Theme.Metric.windowPad)
         }
         .onAppear {
+            catalog.configureWorkspace(workspaceRoot)
             Task {
                 await store.syncCombatState()
-                speedInput = String(format: "%.2g", store.combatState.speedRatio)
-                damageInput = String(format: "%.2g", store.combatState.damageRatio)
+                if store.combatState.isKnown("speedRatio") {
+                    speedInput = String(format: "%.2g", store.combatState.speedRatio)
+                }
+                if store.combatState.isKnown("damageRatio") {
+                    damageInput = String(format: "%.2g", store.combatState.damageRatio)
+                }
+            }
+        }
+        .onChange(of: store.bridgeURL) { _, _ in
+            attrValueInput = ""
+        }
+        .alert("确认修改角色战斗属性？", isPresented: $confirmBattleAttr) {
+            Button("确认写入", role: .destructive) {
+                guard let attr = selectedBattleAttr,
+                      let val = parsedBattleAttrInt32,
+                      let roleRid = store.status?.roleRid, !roleRid.isEmpty else { return }
+                Task { _ = await store.sendBattleAttrGuarded(attr: attr, value: val, expectedRoleRid: roleRid) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            let roleName = store.status?.roleName ?? "未知角色"
+            let roleRid = store.status?.roleRid ?? ""
+            Text(
+                "将修改 \(store.bridgeURL) 的角色「\(roleName)」（RID \(roleRid)）战斗属性：\n\n"
+                + "\(selectedBattleAttr?.display ?? "")  →  \(attrValueInput.trimmingCharacters(in: .whitespaces))\n\n"
+                + "\(battleAttrPreviewCommand ?? "")\n（提交前将再次复核 /status 防止切号误写）"
+            )
+        }
+    }
+
+    private var battleAttributeCard: some View {
+        Card(
+            title: "战斗属性设置（set_battle_attr）",
+            icon: "dial.high.fill",
+            subtitle: "来自 qagm_commands.json · 共 \(catalog.battleAttributes.count) 项"
+        ) {
+            HStack(spacing: 6) {
+                Button("重载目录") { catalog.reload() }
+                    .controlSize(.small)
+                Button("另选 JSON…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = true
+                    panel.canChooseDirectories = false
+                    panel.allowedContentTypes = [.json]
+                    if panel.runModal() == .OK, let url = panel.url {
+                        catalog.reload(customPath: url.path)
+                    }
+                }
+                .controlSize(.small)
+            }
+        } content: {
+            if catalog.battleAttributes.isEmpty {
+                Notice(icon: "exclamationmark.triangle.fill", color: .orange,
+                       text: catalog.loadError ?? "未读取到 set_battle_attr 属性列表，请点击右上角「另选 JSON…」加载 qagm_commands.json。")
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            TextField("按属性名或 ID 搜索…", text: $attrSearchText)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                            if !attrSearchText.isEmpty {
+                                Button("清空") { attrSearchText = "" }.controlSize(.mini)
+                            }
+                        }
+                        List(filteredBattleAttrs, selection: $selectedAttrId) { attr in
+                            HStack(spacing: 8) {
+                                Text("\(attr.id)")
+                                    .font(Theme.monoSmall)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 44, alignment: .leading)
+                                Text(attr.label)
+                                    .font(.system(size: 11.5))
+                                    .lineLimit(1)
+                            }
+                            .tag(attr.id)
+                        }
+                        .listStyle(.inset)
+                        .frame(height: 170)
+                        .onChange(of: selectedAttrId) { _, _ in attrValueInput = "" }
+                    }
+                    .frame(minWidth: 230, maxWidth: 300)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(selectedBattleAttr?.display ?? "请在左侧选择要修改的战斗属性")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(selectedBattleAttr != nil ? Color.primary : Color.secondary)
+
+                        Text("目标：当前登录角色（新数值请按服务器原始整数单位填写，支持 Int32）")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+
+                        TextField("输入 32 位整数", text: $attrValueInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(Theme.mono)
+                            .frame(width: 210)
+
+                        Text(battleAttrPreviewCommand ?? "选定属性并输入有效 32 位整数后预览指令")
+                            .font(Theme.monoSmall)
+                            .foregroundStyle(battleAttrPreviewCommand != nil ? Color.primary : Color.secondary)
+                            .padding(6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(Theme.wellBackground))
+                            .textSelection(.enabled)
+
+                        HStack(spacing: 8) {
+                            Button("确认修改…") {
+                                guard let st = store.status, st.isConnected, st.isLoggedIn, !st.roleRid.isEmpty else {
+                                    store.showNotice("未确认当前登录角色，请先连接并进入游戏", isError: true)
+                                    Task { await store.refreshStatus(silent: false) }
+                                    return
+                                }
+                                confirmBattleAttr = true
+                            }
+                            .buttonStyle(HIGProminentButtonStyle())
+                            .controlSize(.small)
+                            .disabled(battleAttrPreviewCommand == nil)
+
+                            Button("复制指令") {
+                                guard let cmd = battleAttrPreviewCommand else { return }
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(cmd, forType: .string)
+                                store.showNotice("已复制：\(cmd)", isError: false)
+                            }
+                            .controlSize(.small)
+                            .disabled(battleAttrPreviewCommand == nil)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
     }
 
     @ViewBuilder
-    private func combatToggleRow(_ title: String, subtitle: String, value: Bool, onChange: @escaping (Bool) async -> Void) -> some View {
+    private func combatToggleRow(_ title: String, subtitle: String, fieldKey: String, value: Bool, onChange: @escaping (Bool) async -> Void) -> some View {
+        let known = store.combatState.isKnown(fieldKey)
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.system(size: 12, weight: .medium))
                 Text(subtitle).font(Theme.monoSmall).foregroundStyle(.tertiary)
             }
             Spacer()
+            Text(known ? (value ? "已开" : "已关") : "未知")
+                .font(Theme.monoSmall)
+                .foregroundStyle(known ? (value ? Color.green : Color.secondary) : Color.orange)
             Toggle("", isOn: Binding(
-                get: { value },
+                get: { known ? value : false },
                 set: { next in Task { await onChange(next) } }
             ))
             .toggleStyle(.switch)
@@ -935,30 +1151,31 @@ private struct QagmCombatWorkspace: View {
         .padding(.vertical, 2)
     }
 
-    private func sendToggle(_ kind: String, _ cmd: String) async {
-        _ = await store.sendSingleGm(kind: kind, command: cmd, silentSuccess: true)
-        await store.syncCombatState()
+    private func sendToggle(_ fieldKey: String, _ cmdPrefix: String, _ on: Bool) async {
+        _ = await store.sendCombatClientVerified(
+            field: fieldKey,
+            expected: on ? 1 : 0,
+            command: "\(cmdPrefix) \(on ? 1 : 0)"
+        )
     }
 
     private func applySpeed(_ raw: String) {
-        guard let v = Double(raw.trimmingCharacters(in: .whitespaces)), v >= 0, v <= 10 else {
+        guard let v = Double(raw.trimmingCharacters(in: .whitespaces)), v.isFinite, v >= 0, v <= 10 else {
             store.showNotice("速度倍数需在 0 ~ 10 之间", isError: true)
             return
         }
         Task {
-            _ = await store.sendSingleGm(kind: "client", command: "set_speed_ratio \(v)")
-            await store.syncCombatState()
+            _ = await store.sendCombatClientVerified(field: "speedRatio", expected: v, command: "set_speed_ratio \(v)")
         }
     }
 
     private func applyDamage(_ raw: String) {
-        guard let v = Double(raw.trimmingCharacters(in: .whitespaces)), v >= 0, v <= 100 else {
+        guard let v = Double(raw.trimmingCharacters(in: .whitespaces)), v.isFinite, v >= 0, v <= 100 else {
             store.showNotice("伤害倍数需在 0 ~ 100 之间", isError: true)
             return
         }
         Task {
-            _ = await store.sendSingleGm(kind: "client", command: "set_damage_ratio \(v)")
-            await store.syncCombatState()
+            _ = await store.sendCombatClientVerified(field: "damageRatio", expected: v, command: "set_damage_ratio \(v)")
         }
     }
 
@@ -1506,7 +1723,7 @@ private struct QagmMonitorWorkspace: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 4) {
-                        ForEach(rows.reversed()) { item in
+                        ForEach(Array(rows.suffix(500).reversed())) { item in
                             HStack(spacing: 8) {
                                 Text(Self.formatEpoch(item.epochMs)).font(Theme.monoSmall).foregroundStyle(.tertiary).frame(width: 72, alignment: .leading)
                                 Pill(text: item.kindLabel, color: .blue)
@@ -1644,6 +1861,11 @@ private struct QagmEnvWorkspace: View {
     @State private var dateFields: [Int] = []
     @State private var fastForwardSec = "60"
 
+    // 角色属性设置 (CL 250232: playerattr)
+    @State private var cultivationLevelInput = ""
+    @State private var ageYearInput = ""
+    @State private var danduInput = ""
+
     init(store: QagmStore) {
         self.store = store
         let comps = Calendar(identifier: .gregorian).dateComponents(in: TimeZone(secondsFromGMT: 8 * 3600)!, from: Date())
@@ -1718,6 +1940,75 @@ private struct QagmEnvWorkspace: View {
                                 store.disk.saveAccounts([])
                             }
                             .controlSize(.mini)
+                        }
+                    }
+                }
+
+                // Player Attributes (CL 250232: 修为 / 寿元 / 丹毒 / 坐化无损复活)
+                Card(title: "角色属性设置（修为 / 寿元 / 丹毒 / 坐化复活）", icon: "sparkles") {
+                    Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                        GridRow {
+                            Text("修为等级").font(Theme.TypeStyle.caption).foregroundStyle(.secondary)
+                            TextField("整数等级（set_level）", text: $cultivationLevelInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(Theme.mono)
+                                .frame(width: 170)
+                            Button("设置修为") {
+                                let raw = cultivationLevelInput.trimmingCharacters(in: .whitespaces)
+                                guard let lv = Int(raw), lv >= 0 else {
+                                    store.showNotice("请输入有效的非负整数修为等级", isError: true)
+                                    return
+                                }
+                                Task { _ = await store.sendSingleGm(kind: "server", command: "set_level \(lv)") }
+                            }
+                            .controlSize(.small)
+                            Text("server: set_level <int>").font(Theme.monoSmall).foregroundStyle(.tertiary)
+                        }
+                        GridRow {
+                            Text("寿元岁数").font(Theme.TypeStyle.caption).foregroundStyle(.secondary)
+                            TextField("正整数岁数", text: $ageYearInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(Theme.mono)
+                                .frame(width: 170)
+                            Button("设置寿元") {
+                                let raw = ageYearInput.trimmingCharacters(in: .whitespaces)
+                                guard let yr = Int(raw), yr > 0 else {
+                                    store.showNotice("寿元岁数需为正整数（> 0）", isError: true)
+                                    return
+                                }
+                                Task { _ = await store.sendSingleGm(kind: "client", command: "playerattr set_age_year \(yr)") }
+                            }
+                            .controlSize(.small)
+                            Text("client: playerattr set_age_year <岁>").font(Theme.monoSmall).foregroundStyle(.tertiary)
+                        }
+                        GridRow {
+                            Text("丹毒数值").font(Theme.TypeStyle.caption).foregroundStyle(.secondary)
+                            TextField("整数丹毒值", text: $danduInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(Theme.mono)
+                                .frame(width: 170)
+                            Button("设置丹毒") {
+                                let raw = danduInput.trimmingCharacters(in: .whitespaces)
+                                guard let dd = Int(raw) else {
+                                    store.showNotice("请输入有效的整数丹毒值", isError: true)
+                                    return
+                                }
+                                Task { _ = await store.sendSingleGm(kind: "client", command: "playerattr set_dandu \(dd)") }
+                            }
+                            .controlSize(.small)
+                            Text("client: playerattr set_dandu <int>").font(Theme.monoSmall).foregroundStyle(.tertiary)
+                        }
+                        GridRow {
+                            Text("坐化复活").font(Theme.TypeStyle.caption).foregroundStyle(.secondary)
+                            Button("坐化无损复活") {
+                                Task { _ = await store.sendSingleGm(kind: "client", command: "playerattr zuohua_rebirth") }
+                            }
+                            .buttonStyle(HIGProminentButtonStyle())
+                            .controlSize(.small)
+                            Text("提示：渡劫坐化不是死亡，无需复活重登即可")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .gridCellColumns(2)
                         }
                     }
                 }

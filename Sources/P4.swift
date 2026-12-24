@@ -158,6 +158,40 @@ enum P4Runtime {
         return e
     }
 
+    static func localHostCandidates(extraHost: String = "") -> Set<String> {
+        var cands = Set<String>()
+        var raw = [ProcessInfo.processInfo.hostName]
+        if let localized = Host.current().localizedName, !localized.isEmpty {
+            raw.append(localized)
+        }
+        if !extraHost.isEmpty { raw.append(extraHost) }
+        for item in raw {
+            let low = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !low.isEmpty else { continue }
+            cands.insert(low)
+            if low.hasSuffix(".local") {
+                cands.insert(String(low.dropLast(6)))
+            } else {
+                cands.insert(low + ".local")
+            }
+            if let dot = low.firstIndex(of: ".") {
+                cands.insert(String(low[..<dot]))
+            }
+        }
+        return cands
+    }
+
+    static func isLocalClientHost(_ host: String, localHosts: Set<String>, root: String = "") -> Bool {
+        let low = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !low.isEmpty {
+            if localHosts.contains(low) { return true }
+            if low.hasSuffix(".local"), localHosts.contains(String(low.dropLast(6))) { return true }
+            if let dot = low.firstIndex(of: "."), localHosts.contains(String(low[..<dot])) { return true }
+            return false
+        }
+        return root.hasPrefix("/")
+    }
+
     /// 当服务端要求 ticket（如 security>=3）时，使用已配置密码写入 Helper 私有 P4TICKETS 并重试。
     static func tryAutoLogin(
         binary: String,
@@ -247,6 +281,69 @@ struct P4Manager {
             else if let v = strip(prefix: "Client root: ", from: s) { env.clientRoot = v }
         }
         return (env, nil)
+    }
+
+    /// 单次 `p4 -ztag clients -u <user>` 获取名下所有 Workspace（含 Root / Host / Stream / LineEnd，实测 ~37ms）。
+    func listClients(user: String? = nil, currentHost: String = "") -> ([P4ClientInfo], String?) {
+        var targetUser = (user?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? effectiveUser
+        var resolvedHost = currentHost
+        if targetUser.isEmpty {
+            let (env, err) = readEnv()
+            if let err { return ([], err) }
+            targetUser = env.user.trimmingCharacters(in: .whitespacesAndNewlines)
+            if resolvedHost.isEmpty { resolvedHost = env.host }
+        }
+        guard !targetUser.isEmpty else { return ([], nil) }
+        let r = runP4(["-vnet.maxwait=8", "-ztag", "clients", "-u", targetUser])
+        if !r.ok {
+            let msg = r.stderr.isEmpty ? r.stdout : r.stderr
+            return ([], msg.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        let localHosts = P4Runtime.localHostCandidates(extraHost: resolvedHost)
+        var items: [P4ClientInfo] = []
+        var cur: [String: String] = [:]
+
+        func flush() {
+            guard let name = cur["client"], !name.isEmpty else { cur = [:]; return }
+            let root = cur["Root"] ?? ""
+            let host = cur["Host"] ?? ""
+            let stream = cur["Stream"] ?? ""
+            let lineEnd = cur["LineEnd"] ?? ""
+            let isLocal = P4Runtime.isLocalClientHost(host, localHosts: localHosts, root: root)
+            items.append(P4ClientInfo(
+                name: name,
+                root: root,
+                host: host,
+                stream: stream,
+                lineEnd: lineEnd,
+                isLocalHost: isLocal
+            ))
+            cur = [:]
+        }
+
+        for raw in r.stdout.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(raw)
+            if line.isEmpty { flush(); continue }
+            guard line.hasPrefix("... ") else { continue }
+            let body = line.dropFirst(4)
+            guard let sp = body.firstIndex(of: " ") else { continue }
+            let key = String(body[..<sp])
+            let val = String(body[body.index(after: sp)...])
+            if key == "client", cur["client"] != nil { flush() }
+            cur[key] = val
+        }
+        flush()
+
+        let currentClientLow = p4Client.lowercased()
+        items.sort { a, b in
+            if a.isLocalHost != b.isLocalHost { return a.isLocalHost && !b.isLocalHost }
+            let aCur = a.name.lowercased() == currentClientLow
+            let bCur = b.name.lowercased() == currentClientLow
+            if aCur != bCur { return aCur && !bCur }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+        return (items, nil)
     }
 
     func listPendingChangelists(env: P4Env) -> ([P4Changelist], String?) {

@@ -22,7 +22,26 @@ struct SubmitWorkspaceItem: Codable, Identifiable, Hashable {
     let name: String
     let root: String
     let stream: String
+    let host: String?
+    let line_end: String?
+    let is_local_host: Bool?
     var id: String { name }
+
+    var isLocal: Bool {
+        if let local = is_local_host { return local }
+        return root.hasPrefix("/")
+    }
+
+    var streamShort: String {
+        let s = stream.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "经典视图" }
+        return s.split(separator: "/").last.map(String.init) ?? s
+    }
+
+    var pickerLabel: String {
+        let loc = isLocal ? "本机" : ((host?.isEmpty == false) ? host! : "跨机")
+        return "\(name) · \(streamShort) [\(loc)]"
+    }
 }
 
 struct SubmitInfoResult: Codable {
@@ -196,6 +215,114 @@ struct SubmitCheckJob: Codable, Identifiable, Equatable {
     let error: String
 
     var id: String { "\(check_name)::\(jenkins_job)" }
+}
+
+// MARK: - Release 合入 (P4 Merge) 数据模型
+
+struct MergeStreamItem: Codable, Identifiable, Hashable {
+    let stream: String
+    let name: String
+    let type: String
+    let parent: String
+    let options: String
+    let update: Int
+    var id: String { stream }
+}
+
+struct MergeMetaResult: Codable {
+    let success: Bool
+    let p4user: String
+    let local_host: String
+    let main_client: String
+    let main_root: String
+    let main_stream: String
+    let default_merge_parent_dir: String
+    let source_streams: [MergeStreamItem]
+    let target_streams: [MergeStreamItem]
+    let workspaces: [SubmitWorkspaceItem]
+}
+
+struct MergeCreateClientResult: Codable {
+    let success: Bool
+    let client: SubmitWorkspaceItem?
+    let message: String?
+    let error: String?
+}
+
+struct MergeCandidateItem: Codable, Identifiable, Hashable {
+    let cl: String
+    let user: String
+    let client: String
+    let time: Int
+    let date_str: String
+    let desc: String
+    let short_desc: String
+    let has_tapd: Bool
+    let tapd_tags: [String]
+    let merge_status: String   // merged | pending | unmerged | unknown
+    let pending_cl: String
+    let is_mine: Bool
+    var id: String { cl }
+}
+
+struct MergeCandidatesResult: Codable {
+    let success: Bool
+    let source_stream: String
+    let target_stream: String
+    let target_client: String
+    let interchanges_ok: Bool
+    let interchanges_error: String
+    let elapsed_ms: Int
+    let items: [MergeCandidateItem]
+}
+
+struct MergePreflightFileItem: Codable, Identifiable, Hashable {
+    let depotFile: String
+    let targetDepotFile: String
+    let relPath: String
+    let action: String
+    let rev: Int
+    let type: String
+    let targetHeadRev: Int
+    let lastIntegratedFromRev: Int
+    let alreadyIntegrated: Bool
+    let hasIntermediateGap: Bool
+    let gapNote: String
+    let isBinary: Bool
+    let binaryPiggybackRisk: Bool
+    let isBtAsset: Bool
+    let isOverlap: Bool
+    var id: String { "\(depotFile)#\(rev)" }
+    var fileName: String { (relPath as NSString).lastPathComponent }
+}
+
+struct MergePreflightCLReport: Codable, Identifiable, Hashable {
+    let cl: String
+    let user: String
+    let desc: String
+    let has_tapd: Bool
+    let tapd_tags: [String]
+    let preview_merge_desc: String
+    let excluded_art_only: Int
+    let files: [MergePreflightFileItem]
+    var id: String { cl }
+}
+
+struct MergePreflightResult: Codable {
+    let success: Bool
+    let can_proceed: Bool
+    let mode: String
+    let source_stream: String
+    let target_stream: String
+    let target_client: String
+    let target_root: String
+    let ordered_cls: [String]
+    let blocking_errors: [String]
+    let warnings: [String]
+    let overlap_files: [String]
+    let excluded_art_only_count: Int
+    let existing_opened_count: Int
+    let cl_reports: [MergePreflightCLReport]
 }
 
 struct SubmitLogEntry: Identifiable, Equatable {

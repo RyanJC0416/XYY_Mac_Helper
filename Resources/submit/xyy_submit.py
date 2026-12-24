@@ -1400,15 +1400,12 @@ def cmd_info(p4: P4Runner, check_server_url: Optional[str]) -> dict[str, Any]:
         except Exception as e:
             cs_err = str(e)
 
-    # Workspaces owned by current user
-    ws_list: list[dict[str, str]] = []
+    # Workspaces owned by current user (all clients, local-host first, with Host & Stream metadata)
+    ws_list: list[dict[str, Any]] = []
     if user:
-        w_recs = p4.run_json(["clients", "-u", user], allow_fail=True)
-        for wr in w_recs:
-            cname = str(wr.get("client", ""))
-            croot = str(wr.get("Root", ""))
-            if cname and (croot.startswith("/") or cname == client):
-                ws_list.append({"name": cname, "root": croot, "stream": str(wr.get("Stream", ""))})
+        import xyy_p4_merge
+        local_hosts = xyy_p4_merge.local_host_candidates(info)
+        ws_list = xyy_p4_merge._list_user_clients(p4, user, local_hosts, current_client=client)
 
     return {
         "p4_connected": bool(port and user and client),
@@ -2621,6 +2618,47 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_sub.add_argument("--stream", action="store_true")
     p_sub.add_argument("--json", action="store_true")
 
+    # Release Merge (P4 Merge) subcommands
+    p_mm = sub.add_parser("merge-meta")
+    p_mm.add_argument("--json", action="store_true")
+
+    p_mcc = sub.add_parser("merge-create-client")
+    p_mcc.add_argument("--target-stream", required=True)
+    p_mcc.add_argument("--client-name", default="")
+    p_mcc.add_argument("--root-dir", default="")
+    p_mcc.add_argument("--json", action="store_true")
+
+    p_mc = sub.add_parser("merge-candidates")
+    p_mc.add_argument("--source-stream", default="//xyy_project/dev")
+    p_mc.add_argument("--target-stream", required=True)
+    p_mc.add_argument("--target-client", default="")
+    p_mc.add_argument("--limit", type=int, default=50)
+    p_mc.add_argument("--author", default="")
+    p_mc.add_argument("--json", action="store_true")
+
+    p_mp = sub.add_parser("merge-preflight")
+    p_mp.add_argument("--source-stream", default="//xyy_project/dev")
+    p_mp.add_argument("--target-stream", required=True)
+    p_mp.add_argument("--target-client", required=True)
+    p_mp.add_argument("--cls-json", required=True)
+    p_mp.add_argument("--mode", choices=["pending", "submit"], default="pending")
+    p_mp.add_argument("--include-art-only", action="store_true")
+    p_mp.add_argument("--allow-no-tapd", action="store_true")
+    p_mp.add_argument("--json", action="store_true")
+
+    p_mr = sub.add_parser("merge-run")
+    p_mr.add_argument("--source-stream", default="//xyy_project/dev")
+    p_mr.add_argument("--target-stream", required=True)
+    p_mr.add_argument("--target-client", required=True)
+    p_mr.add_argument("--cls-json", required=True)
+    p_mr.add_argument("--strategy", choices=["am_fallback_at", "force_at"], default="am_fallback_at")
+    p_mr.add_argument("--auto-submit", action="store_true")
+    p_mr.add_argument("--pending-only", action="store_true")
+    p_mr.add_argument("--include-art-only", action="store_true")
+    p_mr.add_argument("--allow-no-tapd", action="store_true")
+    p_mr.add_argument("--stream", action="store_true")
+    p_mr.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     resolved_ws = resolve_submit_workspace(
         args.workspace,
@@ -2635,7 +2673,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         p4client=args.client or None,
     )
 
-    agent_tracked = args.cmd not in ("info", "list-cls", "cl-detail", "reconcile-preview")
+    agent_tracked = args.cmd not in (
+        "info", "list-cls", "cl-detail", "reconcile-preview",
+        "merge-meta", "merge-candidates", "merge-preflight",
+    )
     emitter: Optional[EventEmitter] = None
     if agent_tracked and agent_event_log is not None:
         agent_event_log.emit_agent_event(
@@ -2698,6 +2739,62 @@ def main(argv: Optional[list[str]] = None) -> int:
                 skip_check=args.skip_check,
                 no_tag=args.no_tag,
                 check_server_url=args.check_server,
+                emitter=emitter,
+                fence=fence,
+            )
+            if args.stream:
+                return 0 if res.get("success") else 1
+        elif args.cmd == "merge-meta":
+            import xyy_p4_merge
+            res = xyy_p4_merge.cmd_merge_meta(p4)
+        elif args.cmd == "merge-create-client":
+            import xyy_p4_merge
+            res = xyy_p4_merge.cmd_merge_create_client(
+                p4,
+                target_stream=args.target_stream,
+                client_name=args.client_name,
+                root_dir=args.root_dir,
+            )
+        elif args.cmd == "merge-candidates":
+            import xyy_p4_merge
+            res = xyy_p4_merge.cmd_merge_candidates(
+                p4,
+                source_stream=args.source_stream,
+                target_stream=args.target_stream,
+                target_client=args.target_client,
+                limit=args.limit,
+                author=args.author,
+            )
+        elif args.cmd == "merge-preflight":
+            import xyy_p4_merge
+            cl_list = [str(x) for x in _load_json_list_arg(args.cls_json)]
+            res = xyy_p4_merge.cmd_merge_preflight(
+                p4,
+                source_stream=args.source_stream,
+                target_stream=args.target_stream,
+                target_client=args.target_client,
+                cl_list=cl_list,
+                mode=args.mode,
+                exclude_art_only=not args.include_art_only,
+                allow_no_tapd=args.allow_no_tapd,
+            )
+        elif args.cmd == "merge-run":
+            import xyy_p4_merge
+            cl_list = [str(x) for x in _load_json_list_arg(args.cls_json)]
+            emitter = EventEmitter(stream=args.stream, agent_action=args.cmd)
+            fence = SubmitControlFence()
+            start_stdin_control_listener(fence, emitter)
+            auto_sub = bool(args.auto_submit and not args.pending_only)
+            res = xyy_p4_merge.cmd_merge_run(
+                p4=p4,
+                source_stream=args.source_stream,
+                target_stream=args.target_stream,
+                target_client=args.target_client,
+                cl_list=cl_list,
+                strategy=args.strategy,
+                auto_submit=auto_sub,
+                exclude_art_only=not args.include_art_only,
+                allow_no_tapd=args.allow_no_tapd,
                 emitter=emitter,
                 fence=fence,
             )
