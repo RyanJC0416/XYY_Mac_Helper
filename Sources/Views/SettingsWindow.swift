@@ -80,7 +80,7 @@ struct RenderAdaptPageView: View {
         }
         .onAppear {
             if state.p4Env.user.isEmpty { state.refreshP4() }
-            state.refreshInjector()
+            if state.injectorCheckedAt == nil { state.refreshInjector() }
         }
     }
 }
@@ -88,6 +88,7 @@ struct RenderAdaptPageView: View {
 /// 统一设置页面（工作台侧栏「设置」— 顶部分段切换，消除嵌套双侧栏）
 struct SettingsPageView: View {
     @EnvironmentObject var state: AppState
+    @State private var hasLoadedOnce: Bool = false
 
     private static let settingTabs: [SettingsSection] = [.general, .perforce, .cleanup, .about]
 
@@ -127,6 +128,8 @@ struct SettingsPageView: View {
             }
         }
         .onAppear {
+            guard !hasLoadedOnce else { return }
+            hasLoadedOnce = true
             if state.p4Env.user.isEmpty { state.refreshP4() }
             state.refreshSnapshotSizes()
             state.refreshUnityTmpSizes()

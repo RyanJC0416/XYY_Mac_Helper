@@ -358,7 +358,7 @@ namespace Performance.MacGPU
                 ClampControllerQuality(ctrl, QualityId.VegetationWindQuality, Mathf.Clamp(cfg.maxWorldWindQuality, 0, 4));
                 if (!Application.isEditor)
                 {
-                    ctrl.SetValue(QualityId.VSync, cfg.enableVSync ? 1f : 0f, out _);
+                    ctrl.SetValue(QualityId.VSync, (cfg.enableVSync && cfg.targetFrameRate <= 0) ? 1f : 0f, out _);
                     if (cfg.targetFrameRate == 60)
                         ctrl.SetValue(QualityId.FrameRate, 1f, out _);
                 }
@@ -401,7 +401,7 @@ namespace Performance.MacGPU
                 ctrl.SetValue(QualityId.VegetationWindQuality, Mathf.Clamp(cfg.maxWorldWindQuality, 0, 4), out _);
                 if (!Application.isEditor)
                 {
-                    ctrl.SetValue(QualityId.VSync, cfg.enableVSync ? 1f : 0f, out _);
+                    ctrl.SetValue(QualityId.VSync, (cfg.enableVSync && cfg.targetFrameRate <= 0) ? 1f : 0f, out _);
                     if (cfg.targetFrameRate == 60)
                         ctrl.SetValue(QualityId.FrameRate, 1f, out _);
                 }
@@ -1022,19 +1022,13 @@ namespace Performance.MacGPU
                 // Editor 限帧由纯运行时的 Application.targetFrameRate 承担并在退出 Play 时还原。
                 if (!Application.isEditor)
                 {
-                    int refresh = 0;
-                    try { refresh = Mathf.RoundToInt((float)Screen.currentResolution.refreshRateRatio.value); }
-                    catch { refresh = Screen.currentResolution.refreshRate; }
-
-                    if (!cfg.enableVSync)
+                    // macOS 窗口合成器原生无撕裂；120Hz ProMotion 下 vSyncCount=2 会把略超 16.67ms 的帧
+                    // 硬量化到 3 VBlank (25.0ms / 40.0fps) 甚至 4 VBlank (30fps)，即使降 RenderScale 也无法回升。
+                    // 指定 targetFrameRate 时统一走 vSyncCount=0 + Application.targetFrameRate 平滑限帧；
+                    // 仅在未指定 targetFrameRate 时保留 vSyncCount=1 防止 GPU 无上限跑满。
+                    if (!cfg.enableVSync || target > 0)
                     {
                         QualitySettings.vSyncCount = 0;
-                    }
-                    else if (target > 0 && refresh > 0 && target * 2 == refresh)
-                    {
-                        // 120Hz 屏 + 60fps 目标：Metal 支持半刷新率 VSync（vSyncCount=2），
-                        // 这比关 VSync 开限帧更稳（不会出现撕裂，也不会让 GPU 跑满到超时）
-                        QualitySettings.vSyncCount = 2;
                     }
                     else
                     {

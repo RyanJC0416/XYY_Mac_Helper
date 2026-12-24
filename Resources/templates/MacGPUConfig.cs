@@ -136,8 +136,8 @@ namespace Performance.MacGPU
                  + "33 ≈ 60fps 下留两帧的余量。")]
         [Range(8, 200)] public int cloudFrameBudgetMs = 33;
 
-        [Tooltip("自适应允许的最大块数/帧。低档一块是 32³，4 块约 13 万体素，避免重图预计算拖慢帧率。")]
-        [Range(1, 60)] public int cloudLoadPerFrameMax = 4;
+        [Tooltip("自适应允许的最大块数/帧。低档一块是 32³，限制为 2 块可消除大世界切块时的 180ms 级周期毛刺。")]
+        [Range(1, 60)] public int cloudLoadPerFrameMax = 2;
 
         [Tooltip("四层体积云（穹顶/铺底/WorldVDB/ObjectVDB）光步进上限，防止高档 32 步光采样拖垮 Metal 追踪。")]
         [Range(2, 16)] public int cloudMaxLightSteps = 6;

@@ -44,6 +44,31 @@ struct PspConfigResult: Codable, Sendable {
     let commands_count: Int
 }
 
+struct PspVersionInfo: Codable, Equatable, Sendable {
+    let branch: String?
+    let cl: String?
+    let cl_modified: Bool?
+    let commit: String?
+    let commit_short: String?
+    let datetime: String?
+    let datetime_short: String?
+    let build_type: String?
+    let build_type_short: String?
+    let relfile: String?
+    let res_file: String?
+    let package_format: String?
+    let project: String?
+
+    var hasAnyField: Bool {
+        !(branch ?? "").isEmpty
+            || !(cl ?? "").isEmpty
+            || !(commit_short ?? "").isEmpty
+            || !(datetime ?? "").isEmpty
+            || !(relfile ?? "").isEmpty
+            || !(res_file ?? "").isEmpty
+    }
+}
+
 struct PspStatusSnapshot: Codable, Equatable, Sendable {
     let success: Bool
     let server: String
@@ -55,9 +80,11 @@ struct PspStatusSnapshot: Codable, Equatable, Sendable {
     let stopped_services: [String]?
     let status_raw: String
     let version_summary: String
+    let version_info: PspVersionInfo?
     let version_raw: String
     let res_uploaded: Bool
     let local_cur_version: String
+    let local_content_commit: String?
     let message: String?
 }
 
@@ -99,6 +126,14 @@ struct PspLogEntry: Identifiable, Equatable, Sendable {
     let level: String
     let message: String
     let ts: String
+    let isAgent: Bool
+
+    init(level: String, message: String, ts: String, isAgent: Bool = false) {
+        self.level = level
+        self.message = message
+        self.ts = ts
+        self.isAgent = isAgent
+    }
 
     var color: Color {
         switch level.uppercased() {
@@ -106,7 +141,7 @@ struct PspLogEntry: Identifiable, Equatable, Sendable {
         case "WARN": return .orange
         case "FAIL", "ERROR": return .red
         case "RAW": return .secondary
-        default: return .primary
+        default: return isAgent ? .indigo : .primary
         }
     }
 }
@@ -127,9 +162,11 @@ private struct PspStreamEnvelope: Decodable {
     let stopped_services: [String]?
     let status_raw: String?
     let version_summary: String?
+    let version_info: PspVersionInfo?
     let version_raw: String?
     let res_uploaded: Bool?
     let local_cur_version: String?
+    let local_content_commit: String?
     let error: String?
 }
 
@@ -301,9 +338,37 @@ final class PspStore: ObservableObject {
     private let bridge = PspBridge()
     private var noticeTask: Task<Void, Never>?
     private var lockHeartbeatTask: Task<Void, Never>?
+    private var externalRefreshTask: Task<Void, Never>?
     private var activeWorkspace: String = ""
     private var lastAttemptedLock: Bool = false
     private static let maxLogs = 600
+
+    var serverVersionInfo: PspVersionInfo? {
+        status?.version_info
+    }
+
+    var serverVersionSummary: String {
+        (status?.version_summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var serverCommitMatchesLocal: Bool? {
+        let local = localContentCommit.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let remote = (serverVersionInfo?.commit_short ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !local.isEmpty, !remote.isEmpty else { return nil }
+        return remote.hasPrefix(local) || local.hasPrefix(remote)
+    }
+
+    func versionMatchesCurrentServer(_ versionName: String) -> Bool {
+        guard let vi = serverVersionInfo else { return false }
+        let clean = versionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        for cand in [vi.relfile ?? "", vi.res_file ?? ""] where !cand.isEmpty {
+            if cand == clean || cand.replacingOccurrences(of: ".tar.gz", with: "") == clean {
+                return true
+            }
+        }
+        return false
+    }
 
     var selectedServer: PspServerInfo? {
         config?.servers.first(where: { $0.name == selectedServerName })
@@ -356,10 +421,45 @@ final class PspStore: ObservableObject {
         }
     }
 
-    func appendLog(level: String, message: String, ts: String? = nil) {
-        logs.append(PspLogEntry(level: level, message: message, ts: ts ?? Self.nowString()))
+    func appendLog(level: String, message: String, ts: String? = nil, isAgent: Bool = false) {
+        logs.append(PspLogEntry(level: level, message: message, ts: ts ?? Self.nowString(), isAgent: isAgent))
         if logs.count > Self.maxLogs {
             logs.removeFirst(logs.count - Self.maxLogs)
+        }
+    }
+
+    func applyExternalAgentEvent(_ ev: AgentCliEvent, workspace: String) {
+        let rawMsg = (ev.message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let srv = (ev.server ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let msg: String
+        if !rawMsg.isEmpty {
+            if !srv.isEmpty && srv != selectedServerName && !rawMsg.contains(srv) {
+                msg = "[\(srv)] \(rawMsg)"
+            } else {
+                msg = rawMsg
+            }
+        } else {
+            msg = "PSP \(ev.action)\(srv.isEmpty ? "" : " (\(srv))")"
+        }
+
+        appendLog(level: ev.level ?? "INFO", message: msg, ts: ev.ts, isAgent: true)
+
+        if ev.event == "result" || ev.event == "done" {
+            if !isRunning {
+                if let ok = ev.success { lastSuccess = ok }
+                lastMessage = "[Agent] \(msg)"
+            }
+            let targetServer = srv.isEmpty ? selectedServerName : srv
+            let shouldRefresh = ["upload", "service", "upgrade", "disconnect", "status"].contains(ev.action)
+            if shouldRefresh && !workspace.isEmpty && !targetServer.isEmpty && targetServer == selectedServerName {
+                externalRefreshTask?.cancel()
+                externalRefreshTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(1.2))
+                    guard !Task.isCancelled, let self else { return }
+                    guard !self.isRunning, self.selectedServerName == targetServer else { return }
+                    await self.connectAndStatus(workspace: workspace, lock: false)
+                }
+            }
         }
     }
 
@@ -720,12 +820,17 @@ final class PspStore: ObservableObject {
                 stopped_services: env.stopped_services ?? [],
                 status_raw: env.status_raw ?? "",
                 version_summary: env.version_summary ?? "",
+                version_info: env.version_info,
                 version_raw: env.version_raw ?? "",
                 res_uploaded: env.res_uploaded ?? false,
                 local_cur_version: env.local_cur_version ?? (config?.cur_version ?? ""),
+                local_content_commit: env.local_content_commit,
                 message: env.message
             )
             self.status = snap
+            if let lc = env.local_content_commit?.trimmingCharacters(in: .whitespacesAndNewlines), !lc.isEmpty {
+                self.localContentCommit = lc
+            }
             self.isConnected = snap.connected
             self.isLocked = snap.locked
             self.lockOwner = snap.lock_owner

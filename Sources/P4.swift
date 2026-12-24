@@ -145,6 +145,7 @@ enum P4Runtime {
         }
         e["PATH"] = pathParts.joined(separator: ":")
         e["XYY_P4_BINARY"] = resolvedBin
+        e["XYY_HELPER_INTERNAL"] = "1"
 
         if !cfgPort.isEmpty { e["P4PORT"] = cfgPort }
         if !cfgClient.isEmpty { e["P4CLIENT"] = cfgClient }

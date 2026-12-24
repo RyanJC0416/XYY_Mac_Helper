@@ -518,6 +518,11 @@ class DistLocalState:
     branch: str = ""
     installed_at: str = ""
     pending_revision: int = 0
+    cl: str = ""
+    build_type: str = ""
+    note: str = ""
+    build_time: str = ""
+    app_version: str = ""
 
     @classmethod
     def load(cls, path: str) -> "DistLocalState":
@@ -541,19 +546,40 @@ class DistLocalState:
                         st.installed_at = v
                     elif k == "pending_revision":
                         st.pending_revision = _parse_int(v)
+                    elif k == "cl":
+                        st.cl = v
+                    elif k == "build_type":
+                        st.build_type = v
+                    elif k == "note":
+                        st.note = v
+                    elif k == "build_time":
+                        st.build_time = v
+                    elif k == "app_version":
+                        st.app_version = v
         except Exception:
             return cls()
         return st
 
     def save(self, path: str) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        content = (
-            "# 本地安装状态，由启动器自动维护，请勿手工编辑\n"
-            f"revision={self.revision}\n"
-            f"branch={self.branch}\n"
-            f"installed_at={self.installed_at}\n"
-            f"pending_revision={self.pending_revision}\n"
-        )
+        lines = [
+            "# 本地安装状态，由启动器自动维护，请勿手工编辑",
+            f"revision={self.revision}",
+            f"branch={self.branch}",
+            f"installed_at={self.installed_at}",
+            f"pending_revision={self.pending_revision}",
+        ]
+        if self.cl:
+            lines.append(f"cl={self.cl}")
+        if self.build_type:
+            lines.append(f"build_type={self.build_type}")
+        if self.note:
+            lines.append(f"note={self.note.replace(chr(10), ' ').replace(chr(13), '')}")
+        if self.build_time:
+            lines.append(f"build_time={self.build_time}")
+        if self.app_version:
+            lines.append(f"app_version={self.app_version}")
+        content = "\n".join(lines) + "\n"
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
@@ -1122,6 +1148,365 @@ def dir_size_bytes(path: str) -> int:
     return total
 
 
+def _read_manifest_header(manifest_path: str) -> dict[str, str]:
+    """Read only leading `#key\tvalue` header lines from manifest.tsv (<1ms)."""
+    hdr: dict[str, str] = {}
+    if not os.path.isfile(manifest_path):
+        return hdr
+    try:
+        with open(manifest_path, "r", encoding="utf-8", errors="replace") as f:
+            for _ in range(32):
+                line = f.readline()
+                if not line:
+                    break
+                if not line.startswith("#"):
+                    break
+                key, _, val = line[1:].rstrip("\r\n").partition("\t")
+                if key:
+                    hdr[key.strip().lower()] = unescape_tsv(val.strip())
+    except OSError:
+        pass
+    return hdr
+
+
+def _find_game_exe_in_dir(cand_dir: str, exec_rel: str) -> tuple[str, bool]:
+    """Check preferred exec_rel first, then fallback to any non-crashhandler .exe in cand_dir."""
+    if exec_rel:
+        pref = os.path.join(cand_dir, exec_rel.replace("\\", "/"))
+        if os.path.isfile(pref):
+            return pref, True
+    try:
+        for ent in os.scandir(cand_dir):
+            if not ent.is_file():
+                continue
+            low = ent.name.lower()
+            if low.endswith(".exe") and "crashhandler" not in low and "unins" not in low:
+                return ent.path, True
+    except OSError:
+        pass
+    fallback = os.path.join(cand_dir, (exec_rel or "summer_pc.exe").replace("\\", "/"))
+    return fallback, False
+
+
+def _extract_win_build_meta(note: str, dir_name: str) -> tuple[str, str]:
+    """Extract (cl, build_type) from manifest note or folder name."""
+    text = f"{note} {dir_name}"
+    cl = ""
+    m_cl = re.search(r"\bCL[_ -]?(\d{5,})\b", text, re.IGNORECASE)
+    if m_cl:
+        cl = m_cl.group(1)
+
+    low_note = (note or "").lower()
+    low_dir = (dir_name or "").lower()
+    build_type = ""
+    if "development" in low_note or low_note.startswith("w_dev") or "dev" in re.split(r"[\s|_\-]+", low_note):
+        build_type = "development"
+    elif "release" in re.split(r"[\s|_\-]+", low_note) or low_note.startswith("w_r_"):
+        build_type = "release"
+    elif "dev" in re.split(r"[\s|_\-]+", low_dir):
+        build_type = "development"
+    elif "release" in re.split(r"[\s|_\-]+", low_dir):
+        build_type = "release"
+    return cl, build_type
+
+
+def _list_running_pids_for_dir(repo_dir: str, exec_name: str) -> list[int]:
+    """Match running game processes belonging to a specific repo_dir (fallback to exec_name)."""
+    name = os.path.basename(exec_name or "summer_pc.exe").lower()
+    dir_low = os.path.abspath(repo_dir).lower()
+    matched: list[int] = []
+    try:
+        proc = subprocess.run(["/bin/ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5)
+        for line in proc.stdout.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            parts = s.split(None, 1)
+            if len(parts) < 2 or not parts[0].isdigit():
+                continue
+            cmd_low = parts[1].lower()
+            if name in cmd_low and dir_low in cmd_low:
+                matched.append(int(parts[0]))
+    except Exception:
+        pass
+    return matched
+
+
+VERSIONS_META_CACHE_PATH = os.path.join(LAUNCHER_STATE_DIR, "versions_meta_cache.json")
+_UNITY_BUNDLE_VER_RE = re.compile(rb"(?:^|[\x00-\x1f])(0\.\d+\.(\d{5,7})\.\d{5,12})(?:[\x00-\x1f]|$)")
+_NOTE_TIME_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)\b")
+
+
+def _load_versions_meta_cache() -> dict[str, dict[str, dict[str, str]]]:
+    if not os.path.isfile(VERSIONS_META_CACHE_PATH):
+        return {}
+    try:
+        with open(VERSIONS_META_CACHE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_versions_meta_cache(branch: str, items: list[dict[str, Any]]) -> None:
+    if not branch or not items:
+        return
+    try:
+        cache = _load_versions_meta_cache()
+        bkey = normalize_branch_path(branch)
+        entry = cache.get(bkey) if isinstance(cache.get(bkey), dict) else {}
+        for it in items:
+            rev = str(it.get("revision") or "").strip()
+            if not rev:
+                continue
+            entry[rev] = {
+                "cl": str(it.get("changelist") or "").strip(),
+                "build_type": str(it.get("build_type") or "").strip(),
+                "note": str(it.get("message") or it.get("note") or "").strip(),
+                "date": str(it.get("date") or "").strip(),
+            }
+        cache[bkey] = entry
+        os.makedirs(LAUNCHER_STATE_DIR, exist_ok=True)
+        tmp = VERSIONS_META_CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+        os.replace(tmp, VERSIONS_META_CACHE_PATH)
+    except Exception:
+        pass
+
+
+def _lookup_remote_version_meta(base_url: str, branch: str, revision: str) -> dict[str, str]:
+    """Look up (branch, revision) metadata from local cache first, then quick versions.json fetch."""
+    bkey = normalize_branch_path(branch)
+    rev = str(revision or "").strip()
+    if not bkey or not rev:
+        return {}
+    cache = _load_versions_meta_cache()
+    cached = (cache.get(bkey) or {}).get(rev)
+    if isinstance(cached, dict) and (cached.get("cl") or cached.get("note")):
+        return cached
+    if not base_url:
+        return cached if isinstance(cached, dict) else {}
+    try:
+        raw = http_get_json(versions_url(base_url, bkey), allow_404=True, timeout=4)
+        vlist = raw.get("versions", []) if isinstance(raw, dict) else []
+        parsed: list[dict[str, Any]] = []
+        matched: dict[str, str] = {}
+        for v in vlist:
+            if not isinstance(v, dict):
+                continue
+            r = str(_parse_int(str(v.get("revision") or 0)))
+            if r == "0":
+                continue
+            bt = str(v.get("build_type") or "").strip().lower()
+            cl = str(v.get("changelist") or "").strip()
+            note = str(v.get("note") or "").strip()
+            dt = _fmt_iso_local(str(v.get("published_at") or ""))
+            parsed.append({"revision": r, "changelist": cl, "build_type": bt, "message": note, "date": dt})
+            if r == rev:
+                matched = {"cl": cl, "build_type": bt, "note": note, "date": dt}
+        if parsed:
+            _save_versions_meta_cache(bkey, parsed)
+        return matched
+    except Exception:
+        return cached if isinstance(cached, dict) else {}
+
+
+def _extract_unity_bundle_version(cand_dir: str, exec_abs: str) -> tuple[str, str]:
+    """Read Unity bundleVersion (e.g. `0.0.250398.1524403558`) & embedded CL from globalgamemanagers (<3ms)."""
+    cands: list[str] = []
+    if exec_abs:
+        stem = os.path.splitext(os.path.basename(exec_abs))[0]
+        cands.append(os.path.join(cand_dir, f"{stem}_Data", "globalgamemanagers"))
+    try:
+        for ent in os.scandir(cand_dir):
+            if ent.is_dir() and ent.name.endswith("_Data"):
+                ggm = os.path.join(ent.path, "globalgamemanagers")
+                if ggm not in cands:
+                    cands.append(ggm)
+    except OSError:
+        pass
+    for ggm in cands:
+        if not os.path.isfile(ggm):
+            continue
+        try:
+            with open(ggm, "rb") as f:
+                data = f.read(4 * 1024 * 1024)
+            m = _UNITY_BUNDLE_VER_RE.search(data)
+            if m:
+                ver_str = m.group(1).decode("ascii", errors="ignore")
+                cl_str = m.group(2).decode("ascii", errors="ignore")
+                return ver_str, cl_str
+        except OSError:
+            continue
+    return "", ""
+
+
+def _extract_build_time(note: str, created_raw: str) -> str:
+    m = _NOTE_TIME_RE.search(note or "")
+    if m:
+        return m.group(1)
+    if created_raw:
+        return _fmt_iso_local(created_raw)
+    return ""
+
+
+def _format_pipeline_note(cl: str, note: str, app_version: str = "") -> str:
+    parts: list[str] = []
+    if cl:
+        parts.append(f"CL{cl}")
+    if note:
+        parts.append(note)
+    elif app_version:
+        parts.append(f"v{app_version}")
+    return " ".join(parts)
+
+
+def scan_local_builds(
+    storage_root: str,
+    exec_rel: str,
+    active_repo_dir: str,
+    global_pids: Optional[list[int]] = None,
+    base_url: str = "",
+) -> list[dict[str, Any]]:
+    """Scan storage_root for all existing Windows builds (Helper-managed & manually placed)."""
+    sroot = os.path.abspath(os.path.expanduser((storage_root or "").strip()))
+    if not sroot or not os.path.isdir(sroot):
+        return []
+
+    active_abs = os.path.abspath(active_repo_dir) if active_repo_dir else ""
+    candidates: list[tuple[str, str]] = []  # (dir_path, display_dir_name)
+
+    # Check if storage_root itself directly holds a build
+    root_exe, root_has_exe = _find_game_exe_in_dir(sroot, exec_rel)
+    root_has_meta = os.path.isfile(os.path.join(sroot, LOCAL_STATE_DIR, LOCAL_STATE_NAME)) or os.path.isfile(
+        os.path.join(sroot, LOCAL_STATE_DIR, LOCAL_MANIFEST_NAME)
+    )
+    if root_has_exe or root_has_meta:
+        candidates.append((sroot, os.path.basename(sroot)))
+
+    # Scan all non-hidden direct subdirectories (Game_* and manually placed build folders)
+    try:
+        for ent in os.scandir(sroot):
+            if ent.name.startswith("."):
+                continue
+            if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+                continue
+            candidates.append((os.path.abspath(ent.path), ent.name))
+    except OSError:
+        pass
+
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for cand_dir, dir_name in candidates:
+        rp = os.path.realpath(cand_dir)
+        if rp in seen:
+            continue
+        state_dir = os.path.join(cand_dir, LOCAL_STATE_DIR)
+        state_path = os.path.join(state_dir, LOCAL_STATE_NAME)
+        manifest_path = os.path.join(state_dir, LOCAL_MANIFEST_NAME)
+        exec_abs, exec_exists = _find_game_exe_in_dir(cand_dir, exec_rel)
+        has_state = os.path.isfile(state_path)
+        has_manifest = os.path.isfile(manifest_path)
+        if not (exec_exists or has_state or has_manifest):
+            continue
+        seen.add(rp)
+
+        st = DistLocalState.load(state_path) if has_state else DistLocalState()
+        m_hdr = _read_manifest_header(manifest_path) if has_manifest else {}
+
+        rev_int = st.revision if st.revision > 0 else _parse_int(m_hdr.get("revision", ""))
+        revision = str(rev_int) if rev_int > 0 else ""
+
+        branch = (st.branch or m_hdr.get("branch") or "").strip()
+        if not branch:
+            if dir_name.startswith("Game_"):
+                branch = dir_name[len("Game_"):]
+            else:
+                branch = dir_name
+
+        note = (st.note or m_hdr.get("note") or "").strip()
+        note_cl, note_bt = _extract_win_build_meta(note, dir_name)
+
+        # Tier 1: Local Unity binary globalgamemanagers bundleVersion (`0.0.<CL>.<ts>`)
+        app_version = st.app_version.strip()
+        bin_cl = ""
+        if not app_version or not (st.cl or note_cl):
+            b_ver, b_cl = _extract_unity_bundle_version(cand_dir, exec_abs)
+            app_version = app_version or b_ver
+            bin_cl = b_cl
+
+        cl = (st.cl or note_cl or bin_cl).strip()
+        build_type = (st.build_type or note_bt).strip().lower()
+        build_time = (st.build_time or _extract_build_time(note, m_hdr.get("created", ""))).strip()
+
+        # Tier 2: Cached / quick remote versions.json backfill when cl or note still missing
+        if branch and revision and (not cl or not note):
+            rm = _lookup_remote_version_meta(base_url, branch, revision)
+            if rm:
+                cl = cl or rm.get("cl", "")
+                note = note or rm.get("note", "")
+                build_type = build_type or rm.get("build_type", "")
+                build_time = build_time or _extract_build_time(note, "") or rm.get("date", "")
+
+        pipeline_note = _format_pipeline_note(cl, note, app_version)
+
+        size_bytes = _parse_int(m_hdr.get("bytes", ""))
+        if size_bytes <= 0:
+            size_bytes = dir_size_bytes(cand_dir)
+
+        updated_raw = st.installed_at or m_hdr.get("created", "")
+        updated_at = _fmt_iso_local(updated_raw) if updated_raw else ""
+        mtime = 0.0
+        try:
+            mtime = os.path.getmtime(exec_abs if exec_exists else cand_dir)
+            if not updated_at:
+                updated_at = datetime.fromtimestamp(mtime).astimezone().strftime("%Y-%m-%d %H:%M")
+        except OSError:
+            pass
+
+        is_active = bool(active_abs and os.path.abspath(cand_dir) == active_abs)
+        pids = _list_running_pids_for_dir(cand_dir, os.path.basename(exec_abs))
+        if not pids and is_active and global_pids:
+            pids = list(global_pids)
+
+        found.append({
+            "dir_name": dir_name,
+            "repo_dir": cand_dir,
+            "branch": branch,
+            "revision": revision,
+            "cl": cl,
+            "build_type": build_type,
+            "note": note,
+            "pipeline_note": pipeline_note,
+            "app_version": app_version,
+            "build_time": build_time,
+            "size_bytes": size_bytes,
+            "updated_at": updated_at,
+            "exec_path": exec_abs,
+            "exec_exists": exec_exists,
+            "has_manifest": has_manifest,
+            "is_active": is_active,
+            "running": len(pids) > 0,
+            "running_pids": pids,
+            "_sort_mtime": mtime,
+        })
+
+    found.sort(
+        key=lambda x: (
+            1 if x["is_active"] else 0,
+            1 if x["running"] else 0,
+            x["updated_at"],
+            x["_sort_mtime"],
+            x["dir_name"],
+        ),
+        reverse=True,
+    )
+    for item in found:
+        item.pop("_sort_mtime", None)
+    return found
+
+
 def inspect_local_repo(repo_dir: str, exec_rel: str) -> dict[str, Any]:
     state_dir = os.path.join(repo_dir, LOCAL_STATE_DIR)
     state_path = os.path.join(state_dir, LOCAL_STATE_NAME)
@@ -1129,6 +1514,7 @@ def inspect_local_repo(repo_dir: str, exec_rel: str) -> dict[str, Any]:
     tmp_dir = os.path.join(state_dir, LOCAL_TEMP_DIR)
 
     st = DistLocalState.load(state_path)
+    m_hdr = _read_manifest_header(manifest_path) if os.path.isfile(manifest_path) else {}
     has_manifest = os.path.isfile(manifest_path)
     exec_abs = os.path.join(repo_dir, exec_rel.replace("\\", "/")) if exec_rel else ""
     exec_exists = bool(exec_abs and os.path.isfile(exec_abs))
@@ -1141,6 +1527,16 @@ def inspect_local_repo(repo_dir: str, exec_rel: str) -> dict[str, Any]:
         except OSError:
             has_files = False
 
+    note = (st.note or m_hdr.get("note") or "").strip()
+    note_cl, _ = _extract_win_build_meta(note, os.path.basename(repo_dir))
+    app_version = st.app_version.strip()
+    bin_cl = ""
+    if exec_exists and (not app_version or not (st.cl or note_cl)):
+        b_ver, b_cl = _extract_unity_bundle_version(repo_dir, exec_abs)
+        app_version = app_version or b_ver
+        bin_cl = b_cl
+    cl = (st.cl or note_cl or bin_cl).strip()
+
     return {
         "repo_dir": repo_dir,
         "exists": os.path.isdir(repo_dir),
@@ -1151,6 +1547,9 @@ def inspect_local_repo(repo_dir: str, exec_rel: str) -> dict[str, Any]:
         "pending_revision": str(st.pending_revision) if st.pending_revision > 0 else "",
         "pending_bytes": pending_bytes,
         "installed_at": st.installed_at,
+        "cl": cl,
+        "app_version": app_version,
+        "note": note,
         "url": "",
         "exec_path": exec_abs,
         "exec_exists": exec_exists,
@@ -1724,6 +2123,16 @@ def op_status(
     repo_dir = os.path.join(storage_root, branch_dir_name(branch_path))
     local_info = inspect_local_repo(repo_dir, cfg["exec_path"])
     pids = list_running_game_pids(cfg["exec_path"])
+    local_builds = scan_local_builds(
+        storage_root, cfg["exec_path"], repo_dir, global_pids=pids, base_url=cfg["base_url"]
+    )
+    if local_info["exists"] and not local_info.get("cl"):
+        for lb in local_builds:
+            if lb.get("is_active"):
+                local_info["cl"] = lb.get("cl", "")
+                local_info["app_version"] = lb.get("app_version", "")
+                local_info["note"] = lb.get("note", "")
+                break
     player_log = find_latest_player_log(bottle_name, engine=engine)
 
     return {
@@ -1754,6 +2163,7 @@ def op_status(
         "storage_root": storage_root,
         "branch": branch_path,
         "local": local_info,
+        "local_builds": local_builds,
         "running": len(pids) > 0,
         "running_pids": pids,
         "player_log_path": player_log,
@@ -1826,6 +2236,7 @@ def op_revisions(workspace: str, branch: str, limit: int = 80, base_url_override
         })
 
     items.sort(key=lambda x: _parse_int(x["revision"]), reverse=True)
+    _save_versions_meta_cache(bpath, items)
     if limit > 0:
         items = items[:limit]
 
@@ -2044,11 +2455,20 @@ def op_sync(
 
     if not files_to_write and not files_to_delete:
         target_manifest.save_file(local_manifest_path)
+        rm_meta = _lookup_remote_version_meta(cfg["base_url"], bpath, str(target_manifest.revision))
+        b_ver, b_cl = _extract_unity_bundle_version(repo_dir, os.path.join(repo_dir, cfg["exec_path"]))
+        sync_note = (target_manifest.note or rm_meta.get("note", "")).strip()
+        n_cl, n_bt = _extract_win_build_meta(sync_note, branch_dir_name(bpath))
         DistLocalState(
             revision=target_manifest.revision,
             branch=bpath,
             installed_at=datetime.now().astimezone().isoformat(timespec="seconds"),
             pending_revision=0,
+            cl=(rm_meta.get("cl") or n_cl or b_cl).strip(),
+            build_type=(rm_meta.get("build_type") or n_bt).strip(),
+            note=sync_note,
+            build_time=_extract_build_time(sync_note, target_manifest.created_at) or rm_meta.get("date", ""),
+            app_version=b_ver,
         ).save(state_path)
         shutil.rmtree(temp_dir, ignore_errors=True)
         emitter.log("OK", f"本地已是 r{target_manifest.revision}，全部文件一致无需更新")
@@ -2113,11 +2533,20 @@ def op_sync(
 
     # 3. Commit local manifest & state
     target_manifest.save_file(local_manifest_path)
+    rm_meta = _lookup_remote_version_meta(cfg["base_url"], bpath, str(target_manifest.revision))
+    b_ver, b_cl = _extract_unity_bundle_version(repo_dir, os.path.join(repo_dir, cfg["exec_path"]))
+    sync_note = (target_manifest.note or rm_meta.get("note", "")).strip()
+    n_cl, n_bt = _extract_win_build_meta(sync_note, branch_dir_name(bpath))
     DistLocalState(
         revision=target_manifest.revision,
         branch=bpath,
         installed_at=datetime.now().astimezone().isoformat(timespec="seconds"),
         pending_revision=0,
+        cl=(rm_meta.get("cl") or n_cl or b_cl).strip(),
+        build_type=(rm_meta.get("build_type") or n_bt).strip(),
+        note=sync_note,
+        build_time=_extract_build_time(sync_note, target_manifest.created_at) or rm_meta.get("date", ""),
+        app_version=b_ver,
     ).save(state_path)
 
     emitter.log("OK", f"拉取完成：当前版本 r{target_manifest.revision}（零临时包冗余，实际占盘约 {format_size(target_manifest.total_bytes)}）")
@@ -2161,6 +2590,7 @@ def op_launch(
     engine: str = "crossover",
     crossover_path: str = "",
     wine_path: str = "",
+    repo_dir_override: str = "",
 ) -> dict[str, Any]:
     cfg = load_dist_config(workspace)
     saved = load_saved_state()
@@ -2170,11 +2600,16 @@ def op_launch(
     eng = (engine or saved.get("engine") or "crossover").strip().lower()
     if eng not in ("crossover", "wine"):
         eng = "crossover"
-    repo_dir = os.path.join(sroot, branch_dir_name(bpath))
-    exec_abs = os.path.join(repo_dir, cfg["exec_path"])
-
-    if not os.path.isfile(exec_abs):
-        raise LauncherError(f"未找到可执行文件：{exec_abs}，请先点击「拉取打包版」。")
+    if repo_dir_override and repo_dir_override.strip():
+        repo_dir = os.path.abspath(os.path.expanduser(repo_dir_override.strip()))
+        exec_abs, exec_exists = _find_game_exe_in_dir(repo_dir, cfg["exec_path"])
+        if not exec_exists:
+            raise LauncherError(f"未在目录 {repo_dir} 找到可执行文件（期望 {cfg['exec_path']}）。")
+    else:
+        repo_dir = os.path.join(sroot, branch_dir_name(bpath))
+        exec_abs = os.path.join(repo_dir, cfg["exec_path"])
+        if not os.path.isfile(exec_abs):
+            raise LauncherError(f"未找到可执行文件：{exec_abs}，请先点击「拉取打包版」。")
 
     unity_args: list[str] = []
     window_presets = {
@@ -2324,7 +2759,7 @@ def op_launch(
     return res
 
 
-def op_purge(workspace: str, storage_root: str, branch: str) -> dict[str, Any]:
+def op_purge(workspace: str, storage_root: str, branch: str, repo_dir_override: str = "") -> dict[str, Any]:
     cfg = load_dist_config(workspace)
     pids = list_running_game_pids(cfg["exec_path"])
     if pids:
@@ -2332,18 +2767,30 @@ def op_purge(workspace: str, storage_root: str, branch: str) -> dict[str, Any]:
 
     saved = load_saved_state()
     sroot = os.path.abspath(os.path.expanduser((storage_root or saved.get("storage_root") or default_storage_root(workspace)).strip()))
-    bpath = normalize_branch_path(branch or saved.get("last_branch") or cfg["default_branch"])
-    dir_name = branch_dir_name(bpath)
-    repo_dir = os.path.abspath(os.path.join(sroot, dir_name))
-
-    # Safety boundary: only ever delete the dedicated Game_<branch> subdirectory under storage_root
     home_abs = os.path.abspath(os.path.expanduser("~"))
-    if (
-        not dir_name.startswith("Game_")
-        or not repo_dir.startswith(sroot + os.sep)
-        or repo_dir in ("/", home_abs, sroot)
-    ):
-        raise LauncherError(f"路径安全校验失败，拒绝删除：{repo_dir}")
+
+    if repo_dir_override and repo_dir_override.strip():
+        repo_dir = os.path.abspath(os.path.expanduser(repo_dir_override.strip()))
+        dir_name = os.path.basename(repo_dir)
+        # Safety boundary: only allow deleting a direct child directory under storage_root
+        if (
+            not repo_dir.startswith(sroot + os.sep)
+            or os.path.dirname(repo_dir) != sroot
+            or repo_dir in ("/", home_abs, sroot)
+            or dir_name.startswith(".")
+        ):
+            raise LauncherError(f"路径安全校验失败，仅允许删除存放根目录下的子包目录：{repo_dir}")
+    else:
+        bpath = normalize_branch_path(branch or saved.get("last_branch") or cfg["default_branch"])
+        dir_name = branch_dir_name(bpath)
+        repo_dir = os.path.abspath(os.path.join(sroot, dir_name))
+        # Safety boundary: only ever delete the dedicated Game_<branch> subdirectory under storage_root
+        if (
+            not dir_name.startswith("Game_")
+            or not repo_dir.startswith(sroot + os.sep)
+            or repo_dir in ("/", home_abs, sroot)
+        ):
+            raise LauncherError(f"路径安全校验失败，拒绝删除：{repo_dir}")
 
     if not os.path.isdir(repo_dir):
         return {
@@ -2470,6 +2917,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ln = sub.add_parser("launch")
     p_ln.add_argument("--storage-root", default="")
     p_ln.add_argument("--branch", default="trunk")
+    p_ln.add_argument("--repo-dir", default="")
     p_ln.add_argument("--engine", choices=["crossover", "wine"], default="crossover")
     p_ln.add_argument("--crossover-path", default="")
     p_ln.add_argument("--wine-path", default="")
@@ -2497,6 +2945,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_pg = sub.add_parser("purge")
     p_pg.add_argument("--storage-root", default="")
     p_pg.add_argument("--branch", default="trunk")
+    p_pg.add_argument("--repo-dir", default="")
     p_pg.add_argument("--json", action="store_true")
 
     p_pl = sub.add_parser("player-log")
@@ -2648,11 +3097,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 args.high_res, args.unity_gfx, args.window_mode, args.extra_args, emitter,
                 max_width=args.max_width, max_height=args.max_height,
                 engine=args.engine, crossover_path=args.crossover_path, wine_path=args.wine_path,
+                repo_dir_override=args.repo_dir,
             )
         elif args.cmd == "kill":
             res = op_kill(args.workspace)
         elif args.cmd == "purge":
-            res = op_purge(args.workspace, args.storage_root, args.branch)
+            res = op_purge(args.workspace, args.storage_root, args.branch, repo_dir_override=args.repo_dir)
         elif args.cmd == "player-log":
             res = op_player_log(args.bottle, engine=args.engine, tail_lines=args.tail)
         elif args.cmd == "mac-status":

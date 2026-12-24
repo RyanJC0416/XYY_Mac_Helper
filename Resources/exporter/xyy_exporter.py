@@ -29,6 +29,10 @@ _RESOURCES_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _RESOURCES_DIR not in sys.path:
     sys.path.insert(0, _RESOURCES_DIR)
 import p4_helper
+try:
+    import agent_event_log
+except Exception:
+    agent_event_log = None
 
 BIN_FILES = ["data.bytes", "lan_chinese.bytes", "lan_english.bytes"]
 _NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -1509,10 +1513,43 @@ def main(argv: Optional[list[str]] = None) -> int:
     env = resolve_env(args.workspace)
 
     stream_mode = bool(getattr(args, "stream", False))
+    agent_tracked = args.cmd in ("export-sheets", "run-bintools", "run-pipeline", "check-sync")
+
+    def _infer_level(msg: str) -> str:
+        up = msg.upper()
+        if "[FAIL]" in up or "[ERROR]" in up or "[BLOCK]" in up or "FATAL" in up:
+            return "FAIL"
+        if "[WARN]" in up:
+            return "WARN"
+        if "[OK]" in up:
+            return "OK"
+        return "INFO"
 
     def cli_log(msg: str):
+        if agent_tracked and agent_event_log is not None and msg:
+            agent_event_log.emit_agent_event(
+                module="exporter",
+                action=args.cmd,
+                event="log",
+                level=_infer_level(msg),
+                message=msg,
+            )
         if stream_mode or not getattr(args, "json", False):
             print(msg, flush=True)
+
+    if agent_tracked and agent_event_log is not None:
+        detail = ""
+        if args.cmd == "run-pipeline" and getattr(args, "cl", None):
+            detail = f" --cl {args.cl}"
+        elif args.cmd == "export-sheets" and getattr(args, "big", None):
+            detail = f" {os.path.basename(args.big)}"
+        agent_event_log.emit_agent_event(
+            module="exporter",
+            action=args.cmd,
+            event="start",
+            level="INFO",
+            message=f"▶ xyy-export {args.cmd}{detail}",
+        )
 
     if args.cmd == "scan":
         ok, exe_or_err = ensure_bincmd_installed(env, log=lambda m: print(m, file=sys.stderr, flush=True))
@@ -1534,12 +1571,31 @@ def main(argv: Optional[list[str]] = None) -> int:
             _depots, locals_list = get_cl_excels(env, args.cl)
             paths.extend(locals_list)
         res = check_sync(env, list(dict.fromkeys(paths)))
+        ok = not res["stale"]
+        if agent_event_log is not None:
+            agent_event_log.emit_agent_event(
+                module="exporter",
+                action="check-sync",
+                event="result",
+                level="OK" if ok else "FAIL",
+                message=f"同步检查：最新 {len(res['up_to_date'])} · 过期 {len(res['stale'])}",
+                success=ok,
+            )
         print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 1 if res["stale"] else 0
+        return 0 if ok else 1
 
     if args.cmd == "export-sheets":
         big_ooxml_errs = validate_xlsx_ooxml(args.big, expect_zero_formulas=False)
         if big_ooxml_errs:
+            if agent_event_log is not None:
+                agent_event_log.emit_agent_event(
+                    module="exporter",
+                    action="export-sheets",
+                    event="result",
+                    level="FAIL",
+                    message=f"大表 OOXML 校验失败（{len(big_ooxml_errs)} 项）：{big_ooxml_errs[0]}",
+                    success=False,
+                )
             print(json.dumps({"exported": [], "ooxml_errors": big_ooxml_errs}, ensure_ascii=False, indent=2))
             return 1
         probed = probe_workbook(env, args.big)
@@ -1553,11 +1609,39 @@ def main(argv: Optional[list[str]] = None) -> int:
                 os.makedirs(args.out_dir, exist_ok=True)
                 dest = os.path.join(args.out_dir, os.path.basename(dest))
             exported.append(export_big_sheet_to_small(args.big, p["sheet_name"], dest))
+        if agent_event_log is not None:
+            ok = bool(exported)
+            agent_event_log.emit_agent_event(
+                module="exporter",
+                action="export-sheets",
+                event="result",
+                level="OK" if ok else "FAIL",
+                message=f"切页导出完成：共 {len(exported)} 张小表（{os.path.basename(args.big)}）",
+                success=ok,
+            )
         print(json.dumps({"exported": exported}, ensure_ascii=False, indent=2))
         return 0 if exported else 1
 
     if args.cmd == "run-bintools":
         res = run_bintools(env, server_mode=args.server, stream=args.stream, log=cli_log)
+        if agent_event_log is not None:
+            ok = bool(res.get("success"))
+            fe = len(res.get("fatal_errors") or [])
+            ce = len(res.get("check_errors") or [])
+            elapsed = res.get("elapsed", 0)
+            msg = (
+                f"BinTools 完成（0 Error，耗时 {elapsed:.1f}s，data.bytes 已更新）"
+                if ok
+                else f"BinTools 失败（fatal={fe}, check_errors={ce}，耗时 {elapsed:.1f}s）"
+            )
+            agent_event_log.emit_agent_event(
+                module="exporter",
+                action="run-bintools",
+                event="result",
+                level="OK" if ok else "FAIL",
+                message=msg,
+                success=ok,
+            )
         if args.json:
             print("__JSON_RESULT__=" + json.dumps(res, ensure_ascii=False) if stream_mode else json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["success"] else 1
@@ -1578,6 +1662,23 @@ def main(argv: Optional[list[str]] = None) -> int:
             stream=args.stream,
             log=cli_log,
         )
+        if agent_event_log is not None:
+            ok = bool(res.get("success"))
+            elapsed = res.get("elapsed", 0)
+            cl_tag = f" CL {res.get('checked_out_cl')}" if res.get("checked_out_cl") else ""
+            msg = (
+                f"导表管线完成{cl_tag}（耗时 {elapsed:.1f}s）"
+                if ok
+                else f"导表管线失败（{'; '.join((res.get('fatal_errors') or ['校验不通过'])[:2])}）"
+            )
+            agent_event_log.emit_agent_event(
+                module="exporter",
+                action="run-pipeline",
+                event="result",
+                level="OK" if ok else "FAIL",
+                message=msg,
+                success=ok,
+            )
         if args.json:
             print("__JSON_RESULT__=" + json.dumps(res, ensure_ascii=False) if stream_mode else json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["success"] else 1

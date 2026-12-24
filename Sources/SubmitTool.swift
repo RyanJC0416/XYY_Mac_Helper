@@ -203,13 +203,21 @@ struct SubmitLogEntry: Identifiable, Equatable {
     let level: String
     let message: String
     let ts: String
+    let isAgent: Bool
+
+    init(level: String, message: String, ts: String, isAgent: Bool = false) {
+        self.level = level
+        self.message = message
+        self.ts = ts
+        self.isAgent = isAgent
+    }
 
     var color: Color {
         switch level.uppercased() {
         case "OK": return Color.green
         case "WARN": return Color.orange
         case "FAIL", "ERROR": return Color.red
-        default: return Color.primary
+        default: return isAgent ? Color.indigo : Color.primary
         }
     }
 }
@@ -289,10 +297,20 @@ final class SubmitLogStore: ObservableObject {
         }
     }
 
-    func appendLog(level: String, message: String, ts: String? = nil) {
-        logs.append(SubmitLogEntry(level: level, message: message, ts: ts ?? Self.nowString()))
+    func appendLog(level: String, message: String, ts: String? = nil, isAgent: Bool = false) {
+        logs.append(SubmitLogEntry(level: level, message: message, ts: ts ?? Self.nowString(), isAgent: isAgent))
         if logs.count > Self.maxLines {
             logs.removeFirst(logs.count - Self.maxLines)
+        }
+    }
+
+    func applyExternalAgentEvent(_ ev: AgentCliEvent) {
+        let msg = (ev.message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = msg.isEmpty ? "xyy-submit \(ev.action)" : msg
+        appendLog(level: ev.level ?? "INFO", message: display, ts: ev.ts, isAgent: true)
+        if (ev.event == "result" || ev.event == "done"), !isRunning {
+            if let ok = ev.success { lastSuccess = ok }
+            lastMessage = "[Agent] \(display)"
         }
     }
 

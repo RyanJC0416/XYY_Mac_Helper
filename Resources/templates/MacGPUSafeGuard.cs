@@ -218,6 +218,7 @@ namespace Performance.MacGPU
             DontDestroyOnLoad(gameObject);
             InstallLogFilter();
             UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+            RenderPipelineManager.activeRenderPipelineCreated += ResetCloudState;
             MacQualityProfile.OnProfileApplied += OnProfileAppliedRefreshReport;
             ApplyAll("Awake");
             HookCameraRendering();
@@ -245,6 +246,7 @@ namespace Performance.MacGPU
             if (s_instance == this)
                 s_instance = null;
             UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
+            RenderPipelineManager.activeRenderPipelineCreated -= ResetCloudState;
             MacQualityProfile.OnProfileApplied -= OnProfileAppliedRefreshReport;
             UnhookCameraRendering();
             RemoveLogFilter();
@@ -1025,6 +1027,8 @@ namespace Performance.MacGPU
                 // 禁止 macOS Development 包在报错时自动弹出内建 Console 面板；完整日志仍写入 Player.log 由 XYY_Mac_Helper 实时读取
                 Debug.developerConsoleEnabled = false;
                 Debug.developerConsoleVisible = false;
+                // 跳过 Windows 3257 条 ShaderVariant 清单自动预热（Metal 下会触发 2 分钟 0.3fps 假死与 1500+ variant not found 刷屏）
+                PlayerPrefs.SetInt("SHADER_MANUAL_WARMUP", 1);
             }
 
             var device = SystemInfo.graphicsDeviceType;

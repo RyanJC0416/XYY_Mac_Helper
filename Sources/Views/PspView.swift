@@ -80,6 +80,8 @@ private struct PspContentView: View {
     let onOpenFloat: () -> Void
 
     @State private var activeTab: PspTab = .ops
+    @State private var visitedTabs: Set<PspTab> = [.ops]
+    @State private var showRawVersionDetail: Bool = false
     @State private var showServerPopover: Bool = false
     @State private var serverSearch: String = ""
 
@@ -123,7 +125,11 @@ private struct PspContentView: View {
         } else {
             lockLabel = "未锁服"
         }
-        return "\(srv.name) · \(srv.shortAddress) · \(stLabel) · \(lockLabel)"
+        var parts = [srv.name, srv.shortAddress, stLabel, lockLabel]
+        if !store.serverVersionSummary.isEmpty {
+            parts.append(store.serverVersionSummary)
+        }
+        return parts.joined(separator: " · ")
     }
 
     var body: some View {
@@ -288,12 +294,17 @@ private struct PspContentView: View {
             }
 
             VSplitView {
-                Group {
-                    switch activeTab {
-                    case .ops: opsWorkspace
-                    case .version: versionWorkspace
-                    case .actorTime: actorAndTimeWorkspace
-                    case .terminal: terminalWorkspace
+                ZStack {
+                    ForEach(PspTab.allCases) { tab in
+                        if visitedTabs.contains(tab) || activeTab == tab {
+                            let isActive = (activeTab == tab)
+                            pspTabView(for: tab)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .opacity(isActive ? 1 : 0)
+                                .allowsHitTesting(isActive)
+                                .accessibilityHidden(!isActive)
+                                .zIndex(isActive ? 1 : 0)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, minHeight: 260, maxHeight: .infinity)
@@ -313,6 +324,7 @@ private struct PspContentView: View {
             }
         )
         .onAppear {
+            visitedTabs.insert(activeTab)
             if store.config == nil && !store.loadingConfig {
                 Task { await store.loadConfig(workspace: workspaceRoot) }
             }
@@ -321,6 +333,7 @@ private struct PspContentView: View {
             }
         }
         .onChange(of: activeTab) { _, newTab in
+            visitedTabs.insert(newTab)
             if newTab == .version {
                 Task { await store.ensureFreshVersions(workspace: workspaceRoot) }
             }
@@ -390,13 +403,212 @@ private struct PspContentView: View {
                     .help(store.lockMessage.isEmpty ? "当前未持有服务器锁，可点击右上角「重连锁服」" : store.lockMessage)
             }
 
-            if let ver = store.status?.version_summary, !ver.isEmpty {
-                Pill(text: ver.count > 26 ? String(ver.prefix(26)) + "…" : ver, color: .indigo)
+            if !store.serverVersionSummary.isEmpty {
+                let ver = store.serverVersionSummary
+                Pill(text: ver.count > 48 ? String(ver.prefix(48)) + "…" : ver, color: .indigo)
                     .help(store.status?.version_raw ?? ver)
             } else if let localVer = store.config?.cur_version, !localVer.isEmpty {
                 Pill(text: "本地 \(localVer)", color: .secondary)
                     .help("来自本地 version.cnf 的 cur_version")
             }
+        }
+    }
+
+    @ViewBuilder
+    private func pspTabView(for tab: PspTab) -> some View {
+        switch tab {
+        case .ops: opsWorkspace
+        case .version: versionWorkspace
+        case .actorTime: actorAndTimeWorkspace
+        case .terminal: terminalWorkspace
+        }
+    }
+
+    // MARK: - Current Server Version Card / Banner
+
+    @ViewBuilder
+    private var serverVersionCard: some View {
+        if let snap = store.status {
+            let vi = snap.version_info
+            let summary = store.serverVersionSummary
+            let localCur = snap.local_cur_version.isEmpty ? (store.config?.cur_version ?? "") : snap.local_cur_version
+            let localCommit = store.localContentCommit
+
+            Card(
+                title: "当前服务器版本",
+                icon: "tag.fill",
+                subtitle: summary.isEmpty ? "已连接 \(snap.server)（暂无版本输出）" : summary
+            ) {
+                HStack(spacing: 6) {
+                    if let matched = store.serverCommitMatchesLocal {
+                        Pill(
+                            text: matched ? "与本地 Commit 一致 (\(localCommit))" : "与本地 Commit 不一致（本地 \(localCommit)）",
+                            color: matched ? .green : .orange
+                        )
+                    } else if !localCommit.isEmpty {
+                        Pill(text: "本地 Commit \(localCommit)", color: .secondary)
+                    }
+                    if !localCur.isEmpty {
+                        Pill(text: "本地 version.cnf \(localCur)", color: .secondary)
+                    }
+                }
+            } content: {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let vi, vi.hasAnyField {
+                        HStack(spacing: 8) {
+                            if let b = vi.branch, !b.isEmpty {
+                                Pill(text: "分支 \(b)", color: .blue)
+                            }
+                            if let bt = vi.build_type_short, !bt.isEmpty {
+                                Pill(text: bt, color: bt == "REL" ? .green : .indigo)
+                            }
+                            if let cl = vi.cl, !cl.isEmpty {
+                                Pill(text: "CL \(cl)\(vi.cl_modified == true ? " (含本地修改)" : "")", color: .purple)
+                            }
+                            if let dt = vi.datetime, !dt.isEmpty {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "clock")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                    Text(dt)
+                                        .font(Theme.monoSmall)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            if let cs = vi.commit_short, !cs.isEmpty {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "number")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                    Text(cs)
+                                        .font(Theme.monoSmall)
+                                        .textSelection(.enabled)
+                                        .help(vi.commit ?? cs)
+                                }
+                            }
+                            Spacer()
+                        }
+
+                        if !(vi.relfile ?? "").isEmpty || !(vi.res_file ?? "").isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                if let rf = vi.relfile, !rf.isEmpty {
+                                    HStack(spacing: 6) {
+                                        Text("服务包")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 44, alignment: .leading)
+                                        Text(rf)
+                                            .font(Theme.monoSmall)
+                                            .textSelection(.enabled)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                if let resf = vi.res_file, !resf.isEmpty {
+                                    HStack(spacing: 6) {
+                                        Text("资源包")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 44, alignment: .leading)
+                                        Text(resf)
+                                            .font(Theme.monoSmall)
+                                            .textSelection(.enabled)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.wellBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Metric.innerRadius, style: .continuous))
+                        }
+                    }
+
+                    if !snap.version_raw.isEmpty {
+                        DisclosureGroup("查看原始 print-version 输出", isExpanded: $showRawVersionDetail) {
+                            Text(snap.version_raw)
+                                .font(Theme.monoSmall)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(8)
+                                .background(Theme.wellBackground)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Metric.innerRadius, style: .continuous))
+                        }
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } else {
+            HStack(spacing: 8) {
+                Image(systemName: "tag")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Text("当前服务器版本：尚未连接（点击右上角「连接并锁服」或刷新按钮读取服务器分支、CL 与包体版本）")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !store.localContentCommit.isEmpty {
+                    Pill(text: "本地 Commit \(store.localContentCommit)", color: .secondary)
+                }
+                if let localVer = store.config?.cur_version, !localVer.isEmpty {
+                    Pill(text: "本地 \(localVer)", color: .secondary)
+                }
+            }
+            .padding(.horizontal, Theme.Metric.cardPad)
+            .padding(.vertical, 9)
+            .background(Theme.cardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Metric.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.Metric.cardRadius, style: .continuous)
+                    .strokeBorder(Theme.border, lineWidth: 1)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var compactServerVersionBar: some View {
+        if let snap = store.status {
+            let vi = snap.version_info
+            HStack(spacing: 8) {
+                Image(systemName: "tag.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.indigo)
+                Text("当前服务器：")
+                    .font(.system(size: 11.5, weight: .semibold))
+                if !store.serverVersionSummary.isEmpty {
+                    Text(store.serverVersionSummary)
+                        .font(Theme.monoSmall)
+                        .fontWeight(.semibold)
+                        .textSelection(.enabled)
+                } else {
+                    Text("未知版本")
+                        .font(Theme.monoSmall)
+                        .foregroundStyle(.secondary)
+                }
+                if let matched = store.serverCommitMatchesLocal {
+                    Pill(
+                        text: matched ? "匹配本地 \(store.localContentCommit)" : "本地 \(store.localContentCommit)",
+                        color: matched ? .green : .orange
+                    )
+                }
+                if let rf = vi?.relfile, !rf.isEmpty {
+                    Text(rf)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, Theme.Metric.windowPad)
+            .padding(.vertical, 7)
+            .background(Color.indigo.opacity(0.06))
+            Divider()
         }
     }
 
@@ -480,6 +692,8 @@ private struct PspContentView: View {
     private var opsWorkspace: some View {
         ScrollView {
             VStack(spacing: Theme.Metric.gap) {
+                serverVersionCard
+
                 HStack(alignment: .top, spacing: Theme.Metric.gap) {
                     // Service Control Card
                     Card(title: "服务启停控制", icon: "power", subtitle: "常规启停会轮询等待进程到位") {
@@ -536,15 +750,6 @@ private struct PspContentView: View {
                                 }
 
                                 Spacer()
-                            }
-
-                            if let raw = store.status?.version_raw, !raw.isEmpty {
-                                Divider()
-                                Text(raw)
-                                    .font(Theme.monoSmall)
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                    .lineLimit(4)
                             }
                         }
                     }
@@ -739,6 +944,8 @@ private struct PspContentView: View {
         }
 
         return VStack(spacing: 0) {
+            compactServerVersionBar
+
             HStack(spacing: 8) {
                 HIGSearchField(prompt: "搜索版本号…", text: $versionSearch)
                     .frame(maxWidth: 260)
@@ -807,6 +1014,9 @@ private struct PspContentView: View {
                                     .font(Theme.mono)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                                if store.versionMatchesCurrentServer(item.name) {
+                                    Pill(text: "当前运行", color: .indigo)
+                                }
                                 if store.versionMatchesLocalCommit(item.name) {
                                     Pill(text: "匹配本地 \(store.localContentCommit)", color: .green)
                                 }
@@ -1317,6 +1527,14 @@ private struct PspLogPane: View {
                                     Text("[\(entry.ts)]")
                                         .font(Theme.monoSmall)
                                         .foregroundStyle(.tertiary)
+                                    if entry.isAgent {
+                                        Text("Agent")
+                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(Color.indigo)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.indigo.opacity(0.14)))
+                                    }
                                     Text(entry.message)
                                         .font(Theme.monoSmall)
                                         .foregroundStyle(entry.color)

@@ -22,6 +22,7 @@ struct LocalBuildView: View {
     @State private var fullLogContent: String = ""
     @State private var copiedURL: String? = nil
     @State private var lanPortInput: String = "18080"
+    @State private var hasLoadedOnce: Bool = false
 
     var body: some View {
         VStack(spacing: Theme.Metric.gap) {
@@ -76,6 +77,8 @@ struct LocalBuildView: View {
             }
         }
         .onAppear {
+            guard !hasLoadedOnce else { return }
+            hasLoadedOnce = true
             lanPortInput = String(launcherStore.macHostPort)
             refreshLanArchiveCaches()
             Task { await launcherStore.probeExistingLanHost() }

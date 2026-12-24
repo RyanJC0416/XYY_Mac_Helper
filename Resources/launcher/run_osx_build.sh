@@ -155,7 +155,7 @@ fi
 case "$PROFILE" in
   silent|quiet) PROFILE="quiet" ;;
   balanced) PROFILE="balanced" ;;
-  full) PROFILE="full" ;;
+  full|full_speed) PROFILE="full" ;;
   *)
     echo "ERROR: Invalid --profile '$PROFILE' (expected quiet|balanced|full)" >&2
     exit 2

@@ -34,6 +34,10 @@ _RESOURCES_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _RESOURCES_DIR not in sys.path:
     sys.path.insert(0, _RESOURCES_DIR)
 import p4_helper
+try:
+    import agent_event_log
+except Exception:
+    agent_event_log = None
 
 
 APP_SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/XYY_Mac_Helper")
@@ -48,14 +52,52 @@ PSP_CTL_ROOT = "/tmp/xyy_psp_ctl"
 # ---------------------------------------------------------------------------
 
 class EventEmitter:
-    def __init__(self, stream: bool = False) -> None:
+    def __init__(
+        self,
+        stream: bool = False,
+        agent_action: str = "",
+        agent_server: str = "",
+        agent_enabled: bool = True,
+    ) -> None:
         self.stream = stream
+        self.agent_action = agent_action
+        self.agent_server = agent_server
+        self.agent_enabled = agent_enabled
+        self._agent_result_emitted = False
 
     @staticmethod
     def _ts() -> str:
         return time.strftime("%H:%M:%S")
 
     def emit(self, event: str, **payload: Any) -> None:
+        if self.agent_enabled and agent_event_log is not None:
+            if event == "log":
+                agent_event_log.emit_agent_event(
+                    module="psp",
+                    action=self.agent_action or "psp",
+                    event="log",
+                    level=str(payload.get("level") or "INFO"),
+                    message=str(payload.get("message") or ""),
+                    server=self.agent_server,
+                )
+            elif event == "result":
+                self._agent_result_emitted = True
+                ok = payload.get("success")
+                msg = str(payload.get("message") or payload.get("error") or ("执行完成" if ok else "执行失败"))
+                extra = {
+                    "service_state": payload.get("service_state"),
+                    "version_summary": payload.get("version_summary"),
+                }
+                agent_event_log.emit_agent_event(
+                    module="psp",
+                    action=self.agent_action or "psp",
+                    event="result",
+                    level="OK" if ok else "FAIL",
+                    message=msg,
+                    server=str(payload.get("server") or self.agent_server),
+                    success=ok,
+                    extra=extra,
+                )
         if not self.stream:
             return
         obj = {"event": event, "ts": self._ts(), **payload}
@@ -749,23 +791,116 @@ def parse_service_status(raw_text: str) -> str:
     return state
 
 
+def _format_psp_datetime(raw: str) -> tuple[str, str]:
+    """Format `20261224_111053` -> (`2026-12-24 11:10:53`, `12-24 11:10`)."""
+    s = (raw or "").strip()
+    m = re.match(r"^(\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})?$", s)
+    if m:
+        yr, mo, dy, hh, mm, ss = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6) or "00"
+        return (f"{yr}-{mo}-{dy} {hh}:{mm}:{ss}", f"{mo}-{dy} {hh}:{mm}")
+    return (s, s[:16])
+
+
 def parse_version_info(raw_text: str) -> dict[str, Any]:
-    """Parse `pj print-version` output into display version string + res_uploaded flag."""
+    """Parse `pj print-version` output into structured version metadata + readable summary."""
     txt = (raw_text or "").strip()
     lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
-    version_line = lines[0] if lines else ""
+    kv: dict[str, str] = {}
     res_uploaded = False
     for ln in lines:
         low = ln.lower()
         if "upload" in low or "上传" in ln:
             if "yes" in low or "true" in low or "已上传" in ln or "1" in low:
                 res_uploaded = True
-        if "version" in low and ":" in ln and not version_line:
-            version_line = ln
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            key = k.strip().upper()
+            val = v.strip()
+            if key and re.fullmatch(r"[A-Z0-9_]+", key):
+                kv[key] = val
+
+    branch = kv.get("BRANCH", "")
+    cl = kv.get("P4_CHANGELIST", "")
+    cl_modified = kv.get("P4_CHANGELIST_MODIFIED", "").lower() in ("1", "true", "yes")
+    commit = kv.get("COMMIT", "")
+    commit_short = commit[:8] if commit else ""
+    dt_raw = kv.get("DATETIME", "")
+    dt_full, dt_short = _format_psp_datetime(dt_raw)
+    build_type = kv.get("MATRIX_BUILD_TYPE", "")
+    bt_up = build_type.upper()
+    if bt_up == "DEVELOPMENT":
+        build_type_short = "DEV"
+    elif bt_up == "RELEASE":
+        build_type_short = "REL"
+    else:
+        build_type_short = build_type
+
+    relfile_raw = kv.get("RELFILE", "")
+    relfile = os.path.basename(relfile_raw) if relfile_raw else ""
+
+    res_file = kv.get("RES_TRUNK_FILE_NAME", "")
+    if not res_file:
+        for k, v in kv.items():
+            if k.startswith("RES_") and k.endswith("_FILE_NAME") and v:
+                res_file = os.path.basename(v)
+                break
+
+    package_format = kv.get("PACKAGE_FORMAT", "")
+    project = kv.get("PROJECT", "")
+
+    # Fallback extraction from relfile if BRANCH/DATETIME/COMMIT absent
+    if relfile and (not commit_short or not branch):
+        m = re.match(r"^[A-Za-z0-9]+_(\d{8}_\d{6})_([0-9a-fA-F]{7,12})_(.+?)(?:\.tar\.gz|\.tgz)?$", relfile)
+        if m:
+            if not dt_raw:
+                dt_full, dt_short = _format_psp_datetime(m.group(1))
+            if not commit_short:
+                commit_short = m.group(2)[:8]
+            if not branch:
+                branch = m.group(3)
+
+    summary_parts: list[str] = []
+    if branch:
+        summary_parts.append(branch)
+    if cl:
+        summary_parts.append(f"CL {cl}{'*' if cl_modified else ''}")
+    if dt_short:
+        summary_parts.append(dt_short)
+    if commit_short:
+        tail = f"{commit_short} ({build_type_short})" if build_type_short else commit_short
+        summary_parts.append(tail)
+    elif build_type_short:
+        summary_parts.append(build_type_short)
+
+    if summary_parts:
+        summary = " · ".join(summary_parts)
+    else:
+        meaningful = [
+            ln for ln in lines
+            if not any(ln.upper().startswith(p) for p in ("ROOT=", "BUILDER=", "PROJECT=", "BUILD_ARGC="))
+        ]
+        summary = " | ".join((meaningful or lines)[:3]) if lines else ""
+
+    info = {
+        "branch": branch,
+        "cl": cl,
+        "cl_modified": cl_modified,
+        "commit": commit,
+        "commit_short": commit_short,
+        "datetime": dt_full,
+        "datetime_short": dt_short,
+        "build_type": build_type,
+        "build_type_short": build_type_short,
+        "relfile": relfile,
+        "res_file": res_file,
+        "package_format": package_format,
+        "project": project,
+    }
     return {
         "raw": txt,
-        "summary": " | ".join(lines[:3]) if lines else "",
-        "version_line": version_line,
+        "summary": summary,
+        "info": info,
+        "version_line": summary or (lines[0] if lines else ""),
         "res_uploaded": res_uploaded,
     }
 
@@ -1238,9 +1373,11 @@ def op_status(
             "stopped_services": stopped_services,
             "status_raw": st_raw,
             "version_summary": ver_info["summary"],
+            "version_info": ver_info["info"],
             "version_raw": ver_info["raw"],
             "res_uploaded": ver_info["res_uploaded"],
             "local_cur_version": psp_cfg["cur_version"],
+            "local_content_commit": read_local_content_commit(psp_dir),
             "message": summary_msg,
         }
         emitter.emit("status", **snap)
@@ -1795,7 +1932,33 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     psp_dir = resolve_psp_dir(args.workspace)
-    emitter = EventEmitter(stream=getattr(args, "stream", False))
+    agent_server = str(getattr(args, "server", "") or "")
+    agent_enabled = args.cmd not in ("config", "lock-renew")
+    emitter = EventEmitter(
+        stream=getattr(args, "stream", False),
+        agent_action=args.cmd,
+        agent_server=agent_server,
+        agent_enabled=agent_enabled,
+    )
+    if agent_enabled and agent_event_log is not None:
+        srv_suffix = f" ({agent_server})" if agent_server else ""
+        extra_desc = ""
+        if args.cmd == "upload":
+            extra_desc = f" mode={args.mode}"
+        elif args.cmd == "service":
+            extra_desc = f" action={args.action}"
+        elif args.cmd == "upgrade":
+            extra_desc = f" mode={args.mode} version={args.version}"
+        elif args.cmd == "cmd-run":
+            extra_desc = f" name={args.name}"
+        agent_event_log.emit_agent_event(
+            module="psp",
+            action=args.cmd,
+            event="start",
+            level="INFO",
+            message=f"▶ PSP {args.cmd}{extra_desc}{srv_suffix}",
+            server=agent_server,
+        )
 
     try:
         if args.cmd == "config":
@@ -1838,12 +2001,39 @@ def main(argv: Optional[list[str]] = None) -> int:
             else:
                 raise PspError(f"Unknown subcommand: {args.cmd}")
 
+        if agent_enabled and agent_event_log is not None and not emitter._agent_result_emitted:
+            ok = bool(res.get("success", True))
+            msg = str(res.get("message") or (f"PSP {args.cmd} 完成" if ok else f"PSP {args.cmd} 失败"))
+            agent_event_log.emit_agent_event(
+                module="psp",
+                action=args.cmd,
+                event="result",
+                level="OK" if ok else "FAIL",
+                message=msg,
+                server=agent_server,
+                success=ok,
+                extra={
+                    "service_state": res.get("service_state"),
+                    "version_summary": res.get("version_summary"),
+                },
+            )
+
         if getattr(args, "stream", False):
             return 0 if res.get("success", True) else 1
         sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=None if getattr(args, "json", False) else 2) + "\n")
         return 0 if res.get("success", True) else 1
     except Exception as exc:
         err_obj = {"success": False, "error": str(exc), "message": str(exc)}
+        if agent_enabled and agent_event_log is not None and not emitter._agent_result_emitted:
+            agent_event_log.emit_agent_event(
+                module="psp",
+                action=args.cmd,
+                event="result",
+                level="FAIL",
+                message=str(exc),
+                server=agent_server,
+                success=False,
+            )
         if getattr(args, "stream", False):
             emitter.log("FAIL", str(exc))
             emitter.emit("result", **err_obj)

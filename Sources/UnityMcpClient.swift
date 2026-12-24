@@ -70,10 +70,12 @@ enum UnityMcpBridge {
         if !unityProject.isEmpty { args += ["--unity-project", unityProject] }
         args += subcommandArgs
 
+        let procEnv = P4Runtime.processEnvironment()
         let outData = try await Task.detached(priority: .userInitiated) { () -> Data in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             proc.arguments = args
+            proc.environment = procEnv
             let outPipe = Pipe()
             let errPipe = Pipe()
             proc.standardInput = FileHandle.nullDevice

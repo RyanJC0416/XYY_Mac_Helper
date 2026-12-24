@@ -15,7 +15,6 @@ enum HelperNavSection: String, CaseIterable, Identifiable, Hashable {
     case qagm
     case psp
     case launcher
-    case skillDamage
     case renderAdapt
     case settings
 
@@ -30,7 +29,6 @@ enum HelperNavSection: String, CaseIterable, Identifiable, Hashable {
         case .qagm: return "QA 御令台"
         case .psp: return "PSP 版本"
         case .launcher: return "打包版"
-        case .skillDamage: return "技能数值"
         case .renderAdapt: return "Mac 适配"
         case .settings: return "设置"
         }
@@ -45,14 +43,13 @@ enum HelperNavSection: String, CaseIterable, Identifiable, Hashable {
         case .qagm: return "wand.and.stars"
         case .psp: return "shippingbox.fill"
         case .launcher: return "play.desktopcomputer"
-        case .skillDamage: return "slider.horizontal.3"
         case .renderAdapt: return "cpu"
         case .settings: return "gearshape"
         }
     }
 
     static var workspaceItems: [HelperNavSection] {
-        [.overview, .exporter, .submit, .tapd, .qagm, .psp, .launcher, .skillDamage]
+        [.overview, .exporter, .submit, .tapd, .qagm, .psp, .launcher]
     }
 
     static var systemItems: [HelperNavSection] {
@@ -116,6 +113,7 @@ final class AppState: ObservableObject {
 
     @Published var submitSelectedCL: String = ""
     @Published var submitDescDraft: String = ""
+    @Published var submitExternalRefreshToken: Int = 0
     @Published var exporterSearchText: String = ""
 
     let submitLogStore = SubmitLogStore()
@@ -124,7 +122,8 @@ final class AppState: ObservableObject {
     let qagmStore = QagmStore()
     let pspStore = PspStore()
     let launcherStore = LauncherStore()
-    let skillDamageStore = SkillDamageStore()
+    private let agentEventWatcher = AgentEventWatcher()
+    private var exporterExternalRefreshTask: Task<Void, Never>?
     @Published var exporterScan: ExporterScanResult? = nil
     @Published var exporterScanning: Bool = false
     @Published var exporterRunning: Bool = false
@@ -193,6 +192,49 @@ final class AppState: ObservableObject {
         checkForUpdates(interactive: false)
         refreshSnapshotSizes()
         refreshLingshuTools()
+        startAgentEventSync()
+    }
+
+    private func startAgentEventSync() {
+        agentEventWatcher.start { [weak self] ev in
+            Task { @MainActor [weak self] in
+                self?.handleExternalAgentEvent(ev)
+            }
+        }
+    }
+
+    private func handleExternalAgentEvent(_ ev: AgentCliEvent) {
+        let ws = resolvedWorkspaceRoot()
+        switch ev.module.lowercased() {
+        case "psp":
+            pspStore.applyExternalAgentEvent(ev, workspace: ws)
+        case "exporter":
+            let rawMsg = (ev.message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let ts = ev.ts ?? ""
+            let lvl = (ev.level ?? "INFO").uppercased()
+            let tag = lvl == "OK" ? "[OK]" : (lvl == "FAIL" || lvl == "ERROR" ? "[FAIL]" : (lvl == "WARN" ? "[WARN]" : ""))
+            let body = rawMsg.isEmpty ? "xyy-export \(ev.action)" : rawMsg
+            let prefix = ts.isEmpty ? "[Agent]" : "[\(ts)] [Agent]"
+            let line = tag.isEmpty || body.contains(tag) ? "\(prefix) \(body)" : "\(prefix) \(tag) \(body)"
+            exporterLogStore.appendBatch([line], parseBuildTree: false)
+            if ev.event == "result" || ev.event == "done" {
+                exporterExternalRefreshTask?.cancel()
+                exporterExternalRefreshTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(1.0))
+                    guard !Task.isCancelled, let self else { return }
+                    if !self.exporterRunning && !self.exporterScanning {
+                        self.refreshExporterScan()
+                    }
+                }
+            }
+        case "submit":
+            submitLogStore.applyExternalAgentEvent(ev)
+            if ev.event == "result" || ev.event == "done" {
+                submitExternalRefreshToken &+= 1
+            }
+        default:
+            break
+        }
     }
 
     func makeP4() -> P4Manager {

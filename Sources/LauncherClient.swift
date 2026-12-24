@@ -15,10 +15,52 @@ struct LauncherLocalInfo: Codable, Equatable, Sendable {
     let revision: String
     let pending_revision: String?
     let pending_bytes: Int64?
+    let cl: String?
+    let app_version: String?
+    let note: String?
     let url: String
     let exec_path: String
     let exec_exists: Bool
     let size_mb: Int
+}
+
+struct LauncherLocalBuildItem: Codable, Identifiable, Equatable, Sendable {
+    var id: String { repo_dir }
+    let dir_name: String
+    let repo_dir: String
+    let branch: String
+    let revision: String
+    let cl: String?
+    let build_type: String?
+    let note: String?
+    let pipeline_note: String?
+    let app_version: String?
+    let build_time: String?
+    let size_bytes: Int64
+    let updated_at: String?
+    let exec_path: String
+    let exec_exists: Bool
+    let has_manifest: Bool
+    let is_active: Bool
+    let running: Bool
+    let running_pids: [Int]
+
+    var isDev: Bool {
+        (build_type ?? "").lowercased() == "development"
+    }
+
+    var isRelease: Bool {
+        (build_type ?? "").lowercased() == "release"
+    }
+
+    var shortTitle: String {
+        let b = branch.isEmpty ? dir_name : branch
+        var s = revision.isEmpty ? b : "\(b) r\(revision)"
+        if let c = cl, !c.isEmpty {
+            s += " · CL\(c)"
+        }
+        return s
+    }
 }
 
 struct LauncherStatusResult: Codable, Equatable, Sendable {
@@ -48,6 +90,7 @@ struct LauncherStatusResult: Codable, Equatable, Sendable {
     let storage_root: String
     let branch: String
     let local: LauncherLocalInfo
+    let local_builds: [LauncherLocalBuildItem]?
     let running: Bool
     let running_pids: [Int]
     let player_log_path: String
@@ -211,15 +254,47 @@ struct MacInstalledAppItem: Codable, Identifiable, Equatable, Sendable {
     let cl: String?
     let build_timestamp: String?
     let version: String
+    let build_tag: String?
+    let build_profile: String?
     let installed_at: String?
+    let updated_at: String?
     let source_url: String?
+    let source_kind: String?
     let size_bytes: Int64
     let running: Bool
     let running_pids: [Int]
     let manifest: MacAppManifest?
 
     var isLocalBuildSource: Bool {
-        source_url == "local_build"
+        source_kind == "local_build" || source_url == "local_build"
+    }
+
+    var sourceKindLabel: String {
+        switch source_kind {
+        case "local_build": return "本地构建"
+        case "lan_pull": return "局域网拉取"
+        case "manual": return "本地已有"
+        default:
+            if source_url == "local_build" { return "本地构建" }
+            if let s = source_url, s.lowercased().hasPrefix("http") { return "局域网拉取" }
+            return "本地已有"
+        }
+    }
+
+    var sourceKindColor: Color {
+        switch sourceKindLabel {
+        case "本地构建": return .purple
+        case "局域网拉取": return .teal
+        default: return .indigo
+        }
+    }
+
+    var displayUpdatedAt: String {
+        if let u = updated_at, !u.isEmpty { return u }
+        if let raw = installed_at, !raw.isEmpty {
+            return String(raw.prefix(16)).replacingOccurrences(of: "T", with: " ")
+        }
+        return "—"
     }
 }
 
@@ -398,10 +473,12 @@ final class LauncherBridge: @unchecked Sendable {
             throw NSError(domain: "XYYLauncher", code: 1, userInfo: [NSLocalizedDescriptionKey: "App 包内缺少 launcher/xyy_launcher.py"])
         }
         let args = ["-u", script, "--workspace", workspace] + subcommandArgs
+        let procEnv = P4Runtime.processEnvironment()
         let outData: Data = try await Task.detached(priority: .userInitiated) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             proc.arguments = args
+            proc.environment = procEnv
             let outPipe = Pipe()
             let errPipe = Pipe()
             proc.standardInput = FileHandle.nullDevice
@@ -435,10 +512,12 @@ final class LauncherBridge: @unchecked Sendable {
             return 1
         }
         let args = ["-u", script, "--workspace", workspace] + subcommandArgs
+        let procEnv = P4Runtime.processEnvironment()
         return await Task.detached(priority: .userInitiated) { [weak self] () -> Int32 in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             proc.arguments = args
+            proc.environment = procEnv
             let outPipe = Pipe()
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = outPipe
@@ -532,6 +611,7 @@ final class LanHostBridge: @unchecked Sendable {
         if !buildTimestamp.isEmpty { args.append(contentsOf: ["--build-timestamp", buildTimestamp]) }
         if !packageName.isEmpty { args.append(contentsOf: ["--package-name", packageName]) }
 
+        let procEnv = P4Runtime.processEnvironment()
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             let isCurrent: () -> Bool = { self.withLock { self.generation == myGen } }
@@ -540,6 +620,7 @@ final class LanHostBridge: @unchecked Sendable {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             proc.arguments = args
+            proc.environment = procEnv
             let inPipe = Pipe()
             let outPipe = Pipe()
             proc.standardInput = inPipe
@@ -868,6 +949,7 @@ final class LauncherStore: ObservableObject {
 
     var isGameRunning: Bool { status?.running ?? false }
     var isInstalled: Bool { status?.local.exec_exists ?? false }
+    var localWinBuilds: [LauncherLocalBuildItem] { status?.local_builds ?? [] }
     var installedMacApps: [MacInstalledAppItem] { macStatus?.installed_apps ?? [] }
     var selectedMacApp: MacInstalledAppItem? {
         let apps = installedMacApps
@@ -1164,7 +1246,26 @@ final class LauncherStore: ObservableObject {
         }
     }
 
-    func launchGame(workspace: String) async {
+    func switchToLocalWinBuild(_ item: LauncherLocalBuildItem, workspace: String) async {
+        let targetBranch: String = {
+            let b = item.branch.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let exact = branches.first(where: { $0.path == b || $0.name == b }) {
+                return exact.path
+            }
+            if let suffixed = branches.first(where: { $0.path.hasSuffix("/\(b)") || $0.path.replacingOccurrences(of: "/", with: "_") == b }) {
+                return suffixed.path
+            }
+            return b.isEmpty ? selectedBranch : b
+        }()
+        if targetBranch != selectedBranch {
+            selectedBranch = targetBranch
+        }
+        await refreshStatus(workspace: workspace, alsoFetchRemote: false)
+        await fetchRevisions(workspace: workspace)
+        showNotice("已切换到本地分支 \(item.shortTitle)", isError: false)
+    }
+
+    func launchGame(workspace: String, repoDir: String? = nil, labelOverride: String? = nil) async {
         guard !isRunningTask else {
             showNotice("已有任务正在执行（\(currentTaskTitle)）", isError: true)
             return
@@ -1182,6 +1283,7 @@ final class LauncherStore: ObservableObject {
             "--window-mode", windowMode,
             "--stream",
         ]
+        if let rd = repoDir, !rd.isEmpty { args.append(contentsOf: ["--repo-dir", rd]) }
         if !crossoverPath.isEmpty { args.append(contentsOf: ["--crossover-path", crossoverPath]) }
         if !winePath.isEmpty { args.append(contentsOf: ["--wine-path", winePath]) }
         if !storageRoot.isEmpty { args.append(contentsOf: ["--storage-root", storageRoot]) }
@@ -1197,27 +1299,30 @@ final class LauncherStore: ObservableObject {
             args.append(contentsOf: ["--extra-args", extraArgs.trimmingCharacters(in: .whitespacesAndNewlines)])
         }
         let engineTag = isWineMode ? "开源 Wine" : "CrossOver (\(graphicsBackend.uppercased()))"
-        let ok = await runStreamingTask(workspace: workspace, title: "通过 \(engineTag) 启动打包版", args: args)
+        let suffix = (labelOverride?.isEmpty == false) ? "（\(labelOverride!)）" : ""
+        let ok = await runStreamingTask(workspace: workspace, title: "通过 \(engineTag) 启动打包版\(suffix)", args: args)
         if ok {
             try? await Task.sleep(for: .seconds(1.5))
             await refreshStatus(workspace: workspace, alsoFetchRemote: false)
         }
     }
 
-    func purgeBuild(workspace: String) async {
+    func purgeBuild(workspace: String, targetRepoDir: String? = nil, targetLabel: String? = nil) async {
         guard !isRunningTask else {
             showNotice("已有任务正在执行（\(currentTaskTitle)）", isError: true)
             return
         }
+        let label = (targetLabel?.isEmpty == false) ? targetLabel! : selectedBranch
         isRunningTask = true
-        currentTaskTitle = "清空本地打包目录 \(selectedBranch)"
-        appendLog(level: "INFO", message: "▶ 正在清空 \(selectedBranch) 本地打包文件并释放空间…")
+        currentTaskTitle = "清空本地打包目录 \(label)"
+        appendLog(level: "INFO", message: "▶ 正在清空 \(label) 本地打包文件并释放空间…")
         defer {
             isRunningTask = false
             currentTaskTitle = ""
         }
         var args = ["purge", "--branch", selectedBranch, "--json"]
         if !storageRoot.isEmpty { args.append(contentsOf: ["--storage-root", storageRoot]) }
+        if let rd = targetRepoDir, !rd.isEmpty { args.append(contentsOf: ["--repo-dir", rd]) }
         do {
             let res = try await bridge.runJSON(LauncherSimpleResult.self, workspace: workspace, subcommandArgs: args)
             let msg = res.message ?? "已清空本地打包目录"

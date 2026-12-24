@@ -656,12 +656,23 @@ private struct ExporterLogPane: View {
                                 .foregroundStyle(.secondary)
                         } else {
                             ForEach(Array(store.logs.enumerated()), id: \.offset) { idx, line in
-                                Text(line)
-                                    .font(Theme.monoSmall)
-                                    .foregroundStyle(logColor(for: line))
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .id(idx)
+                                let isAgentLine = line.contains("[Agent]")
+                                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                    if isAgentLine {
+                                        Text("Agent")
+                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(Color.indigo)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.indigo.opacity(0.14)))
+                                    }
+                                    Text(isAgentLine ? line.replacingOccurrences(of: "[Agent] ", with: "") : line)
+                                        .font(Theme.monoSmall)
+                                        .foregroundStyle(logColor(for: line, isAgent: isAgentLine))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .id(idx)
                             }
                         }
                     }
@@ -682,7 +693,7 @@ private struct ExporterLogPane: View {
         .background(Theme.cardBackground)
     }
 
-    private func logColor(for line: String) -> Color {
+    private func logColor(for line: String, isAgent: Bool = false) -> Color {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.contains("[OK]") || trimmed == "[WATCH_BUILD_DONE]" || trimmed == "[WATCH_READY]" || trimmed.hasPrefix("[服务] BinTools 已就绪") {
             return .green
@@ -705,6 +716,6 @@ private struct ExporterLogPane: View {
             || trimmed.hasPrefix("Time Cost[") || trimmed.hasPrefix("Last MakeBin") {
             return .secondary
         }
-        return .primary
+        return isAgent ? .indigo : .primary
     }
 }

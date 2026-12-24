@@ -113,6 +113,7 @@ def read_build_meta_sidecar(path: str) -> dict[str, str]:
         stem + ".build_meta.json",
         stem + ".manifest.json",
         os.path.join(parent, f"{base_stem}.build_meta.json"),
+        os.path.join(parent, "build_metadata.json"),
         os.path.join(abs_p, "Contents", "Resources", "xyy_build_meta.json"),
         os.path.join(parent, "xyy_build_meta.json"),
         os.path.join(parent, ".build_meta.json"),
@@ -126,17 +127,25 @@ def read_build_meta_sidecar(path: str) -> dict[str, str]:
                     pkg = str(data.get("package_name") or "").strip()
                     cl_val = str(data.get("cl") or "").strip()
                     bts = str(data.get("build_timestamp") or "").strip()
+                    btag = str(data.get("build_tag") or "").strip()
+                    bprof = str(data.get("profile") or "").strip()
                     if pkg and (not cl_val or not bts):
                         p_cl, p_ts = parse_xyy_package_name(pkg)
                         cl_val = cl_val or p_cl
                         bts = bts or p_ts
                     if cl_val and bts and not pkg:
                         pkg = format_xyy_package_name(cl_val, bts)
-                    if pkg or cl_val or bts:
-                        return {"package_name": pkg, "cl": cl_val, "build_timestamp": bts}
+                    if pkg or cl_val or bts or btag:
+                        return {
+                            "package_name": pkg,
+                            "cl": cl_val,
+                            "build_timestamp": bts,
+                            "build_tag": btag,
+                            "build_profile": bprof,
+                        }
             except Exception:
                 continue
-    return {"package_name": "", "cl": "", "build_timestamp": ""}
+    return {"package_name": "", "cl": "", "build_timestamp": "", "build_tag": "", "build_profile": ""}
 
 
 def _format_size(num_bytes: int) -> str:
@@ -649,6 +658,14 @@ def _inspect_slot_item(
     bts_val = str(st_manifest.get("build_timestamp") or "") if same_app else ""
     pkg_val = str(st_manifest.get("package_name") or "") if same_app else ""
 
+    # Fallback to sidecar build metadata (handles manually copied / local-built .app bundles without state json)
+    sidecar = read_build_meta_sidecar(app_path)
+    cl_val = cl_val or sidecar.get("cl", "")
+    bts_val = bts_val or sidecar.get("build_timestamp", "")
+    pkg_val = pkg_val or sidecar.get("package_name", "")
+    build_tag = sidecar.get("build_tag", "")
+    build_profile = sidecar.get("build_profile", "")
+
     if not is_legacy_root:
         slot_name = os.path.basename(slot_dir)
         p_cl, p_ts = parse_xyy_package_name(slot_name)
@@ -658,7 +675,16 @@ def _inspect_slot_item(
             bts_val = bts_val or p_ts
         if not pkg_val:
             pkg_val = format_xyy_package_name(cl_val, bts_val) if (cl_val and bts_val) else slot_name
+    if not cl_val:
+        # Extract embedded CL from Unity CFBundleShortVersionString (e.g. `0.0.251062.1303123823`)
+        m_v = re.match(r"^0\.\d+\.(\d{5,7})\.\d+$", str(info.get("short_version") or info.get("version") or "").strip())
+        if m_v:
+            cl_val = m_v.group(1)
     if not pkg_val:
+        # Also try parsing CL/timestamp from app_name itself
+        p_cl, p_ts = parse_xyy_package_name(info["app_name"])
+        cl_val = cl_val or p_cl
+        bts_val = bts_val or p_ts
         pkg_val = os.path.splitext(info["app_name"])[0]
 
     try:
@@ -669,11 +695,24 @@ def _inspect_slot_item(
     if not installed_at and mtime > 0:
         installed_at = datetime.fromtimestamp(mtime).astimezone().isoformat(timespec="seconds")
 
+    updated_at = ""
+    if installed_at:
+        try:
+            updated_at = datetime.fromisoformat(installed_at.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            updated_at = installed_at[:16].replace("T", " ")
+
     size_b = int(st_manifest.get("size") or 0) if same_app else 0
     if size_b <= 0:
         size_b = _dir_size_bytes(app_path)
     running_pids = list_running_mac_app_pids(app_path)
     src_url = str(state.get("source_url") or "") if same_app else ""
+    if src_url == "local_build":
+        source_kind = "local_build"
+    elif src_url.lower().startswith(("http://", "https://")):
+        source_kind = "lan_pull"
+    else:
+        source_kind = "manual"
 
     manifest = {
         "schema": int(st_manifest.get("schema") or 1) if same_app else 1,
@@ -705,8 +744,12 @@ def _inspect_slot_item(
         "cl": cl_val,
         "build_timestamp": bts_val,
         "version": manifest["version"],
+        "build_tag": build_tag,
+        "build_profile": build_profile,
         "installed_at": installed_at,
+        "updated_at": updated_at,
         "source_url": src_url,
+        "source_kind": source_kind,
         "size_bytes": size_b,
         "running": len(running_pids) > 0,
         "running_pids": running_pids,
@@ -721,35 +764,34 @@ def _scan_installed_apps(install_dir: str) -> list[dict[str, Any]]:
         return []
     found: list[dict[str, Any]] = []
     seen_real: set[str] = set()
+    skip_dirs = {"Logs", "Library", "Temp", "Archives", "__MACOSX"}
 
-    for entry in os.listdir(install_dir):
-        if entry.startswith("."):
-            continue
-        p = os.path.join(install_dir, entry)
-        if not os.path.isdir(p) or os.path.islink(p):
-            continue
-        if entry.endswith(".app"):
-            rp = os.path.realpath(p)
-            if rp not in seen_real:
-                item = _inspect_slot_item(p, install_dir, install_dir, is_legacy_root=True)
-                if item:
-                    seen_real.add(rp)
-                    found.append(item)
-        else:
-            try:
-                for sub in os.listdir(p):
-                    if sub.startswith(".") or not sub.endswith(".app"):
-                        continue
-                    sp = os.path.join(p, sub)
-                    if os.path.isdir(sp) and not os.path.islink(sp):
-                        rp = os.path.realpath(sp)
-                        if rp not in seen_real:
-                            item = _inspect_slot_item(sp, p, install_dir, is_legacy_root=False)
-                            if item:
-                                seen_real.add(rp)
-                                found.append(item)
-            except OSError:
-                pass
+    def _walk(cur_dir: str, depth: int) -> None:
+        if depth > 3:
+            return
+        try:
+            entries = list(os.scandir(cur_dir))
+        except OSError:
+            return
+        for ent in entries:
+            name = ent.name
+            if name.startswith("."):
+                continue
+            if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+                continue
+            p = ent.path
+            if name.endswith(".app"):
+                rp = os.path.realpath(p)
+                if rp not in seen_real:
+                    is_root = (cur_dir == install_dir)
+                    item = _inspect_slot_item(p, cur_dir, install_dir, is_legacy_root=is_root)
+                    if item:
+                        seen_real.add(rp)
+                        found.append(item)
+            elif depth < 3 and name not in skip_dirs:
+                _walk(p, depth + 1)
+
+    _walk(install_dir, 1)
 
     def _key(it: dict[str, Any]) -> tuple[str, int, float, str]:
         bts = str(it.get("_sort_bts") or "")

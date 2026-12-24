@@ -46,6 +46,8 @@ struct WorkbenchWindow: View {
     @EnvironmentObject var state: AppState
     @Environment(\.openWindow) private var openWindow
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var visitedSections: Set<HelperNavSection> = [.overview]
+    @State private var hasBootstrappedWindow: Bool = false
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -64,6 +66,7 @@ struct WorkbenchWindow: View {
         }
         .navigationSplitViewStyle(.balanced)
         .onAppear {
+            visitedSections.insert(state.activeSection)
             state.openTapdFloatHandler = { openWindow(id: "tapd-float") }
             state.openQagmFloatHandler = { openWindow(id: "qagm-float") }
             state.openPspFloatHandler = { openWindow(id: "psp-float") }
@@ -79,10 +82,16 @@ struct WorkbenchWindow: View {
                 state.pendingOpenPspFloat = false
                 openWindow(id: "psp-float")
             }
-            state.refreshWatchdog()
-            state.refreshProcessList()
-            state.refreshInjector()
-            state.refreshUnityMcp(silent: true)
+            if !hasBootstrappedWindow {
+                hasBootstrappedWindow = true
+                state.refreshWatchdog()
+                state.refreshProcessList()
+                state.refreshInjector()
+                state.refreshUnityMcp(silent: true)
+            }
+        }
+        .onChange(of: state.activeSection) { _, newSec in
+            visitedSections.insert(newSec)
         }
     }
 
@@ -206,10 +215,6 @@ struct WorkbenchWindow: View {
             }
         case .launcher:
             LauncherSidebarBadge(store: state.launcherStore, localBuild: state.launcherStore.localBuild)
-        case .skillDamage:
-            if state.skillDamageStore.isRunning {
-                Circle().fill(Color.green).frame(width: 6, height: 6)
-            }
         case .renderAdapt:
             if !state.injectSummary.allOK {
                 Circle()
@@ -227,9 +232,25 @@ struct WorkbenchWindow: View {
         }
     }
 
-    @ViewBuilder
     private var detailContent: some View {
-        switch state.activeSection {
+        ZStack {
+            ForEach(HelperNavSection.allCases) { sec in
+                if visitedSections.contains(sec) || state.activeSection == sec {
+                    let isActive = (state.activeSection == sec)
+                    sectionView(for: sec)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(isActive ? 1 : 0)
+                        .allowsHitTesting(isActive)
+                        .accessibilityHidden(!isActive)
+                        .zIndex(isActive ? 1 : 0)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sectionView(for sec: HelperNavSection) -> some View {
+        switch sec {
         case .overview:
             OverviewView()
         case .exporter:
@@ -244,8 +265,6 @@ struct WorkbenchWindow: View {
             PspView(isFloatingWindow: false)
         case .launcher:
             LauncherView(store: state.launcherStore)
-        case .skillDamage:
-            SkillDamageView(store: state.skillDamageStore)
         case .renderAdapt:
             RenderAdaptPageView()
         case .settings:

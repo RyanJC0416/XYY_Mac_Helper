@@ -40,8 +40,11 @@ struct LauncherView: View {
     @State private var logDragStartHeight: CGFloat? = nil
     @State private var showFixConfirm: Bool = false
     @State private var showPurgeConfirm: Bool = false
+    @State private var pendingDeleteWinBuild: LauncherLocalBuildItem? = nil
     @State private var showMacPurgeConfirm: Bool = false
     @State private var showStopLocalBuildConfirm: Bool = false
+    @State private var visitedModes: Set<LauncherPlatformMode> = []
+    @State private var initializedModes: Set<LauncherPlatformMode> = []
 
     private var workspaceRoot: String {
         let p = state.unityProjectPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -110,10 +113,11 @@ struct LauncherView: View {
                     let pids = sel.running_pids.map(String.init).joined(separator: ",")
                     parts.append("运行中 \(sel.package_name) (PID \(pids))")
                 } else {
-                    parts.append("已选 \(sel.package_name) · 共 \(store.installedMacApps.count) 个版本")
+                    parts.append("当前 \(sel.package_name) · 本地共 \(store.installedMacApps.count) 个 .app")
                 }
             } else {
-                parts.append("本地未安装 .app")
+                let builtCount = store.localBuild.status?.artifacts.count ?? 0
+                parts.append(builtCount > 0 ? "安装目录暂无 .app（本地构建区已有 \(builtCount) 个可部署）" : "当前安装目录暂无 .app")
             }
             return parts.joined(separator: " · ")
         }
@@ -121,16 +125,23 @@ struct LauncherView: View {
             return "QAGM HTTP 智能区间拉取 · CrossOver 高性能档位"
         }
         var parts: [String] = []
+        let localBuilds = store.localWinBuilds
         if store.isGameRunning {
             let pids = st.running_pids.map(String.init).joined(separator: ",")
             parts.append("运行中 (PID \(pids))")
         } else if store.isInstalled {
-            parts.append("本地 r\(st.local.revision.isEmpty ? "?" : st.local.revision)")
+            let clVal = (st.local.cl ?? localBuilds.first(where: \.is_active)?.cl ?? "")
+            let clTag = clVal.isEmpty ? "" : " · CL\(clVal)"
+            let curTag = "本地 \(st.branch) r\(st.local.revision.isEmpty ? "?" : st.local.revision)\(clTag)"
+            parts.append(localBuilds.count > 1 ? "\(curTag)（共 \(localBuilds.count) 个本地包）" : curTag)
+        } else if !localBuilds.isEmpty {
+            let first = localBuilds[0]
+            parts.append("本地已有 \(localBuilds.count) 个包（\(first.shortTitle)）· 当前分支 \(st.branch) 未装")
         } else {
-            parts.append("未安装")
+            parts.append("本地未安装")
         }
         if !latestRevision.isEmpty {
-            parts.append(store.currentLocalRevision == latestRevision && store.isInstalled ? "已是最新" : "最新 r\(latestRevision)")
+            parts.append(store.currentLocalRevision == latestRevision && store.isInstalled ? "已是最新" : "远端最新 r\(latestRevision)")
         }
         parts.append(store.activeEngineLabel)
         return parts.joined(separator: " · ")
@@ -228,32 +239,67 @@ struct LauncherView: View {
                 environmentAlerts
             }
 
-            ScrollView {
-                VStack(spacing: Theme.Metric.gap) {
-                    // 仅在同步/拉取/打包时出现的全宽实时进度条
-                    if store.platformMode != .macLocalBuild && ((store.isRunningTask && !store.currentTaskTitle.contains("启动")) || store.lanHostStarting) {
-                        syncProgressBanner
-                    }
-
-                    if store.platformMode == .macLocalBuild {
+            ZStack {
+                if visitedModes.contains(.macLocalBuild) || store.platformMode == .macLocalBuild {
+                    let isActive = (store.platformMode == .macLocalBuild)
+                    ScrollView {
                         LocalBuildView(store: store.localBuild, launcherStore: store)
-                    } else if store.platformMode == .macNative {
+                            .padding(Theme.Metric.windowPad)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .opacity(isActive ? 1 : 0)
+                    .allowsHitTesting(isActive)
+                    .accessibilityHidden(!isActive)
+                    .zIndex(isActive ? 1 : 0)
+                }
+
+                if visitedModes.contains(.macNative) || store.platformMode == .macNative {
+                    let isActive = (store.platformMode == .macNative)
+                    ScrollView {
                         VStack(alignment: .leading, spacing: Theme.Metric.gap) {
-                            macPullCard
+                            if (store.isRunningTask && !store.currentTaskTitle.contains("启动")) || store.lanHostStarting {
+                                syncProgressBanner
+                            }
                             macInstalledListCard
+                            macPullCard
                             MacPlayerConsoleCard()
                         }
-                    } else {
-                        HStack(alignment: .top, spacing: Theme.Metric.gap) {
-                            versionCard
-                                .frame(maxWidth: .infinity)
-                            crossoverCard
-                                .frame(width: 320)
-                        }
+                        .padding(Theme.Metric.windowPad)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .opacity(isActive ? 1 : 0)
+                    .allowsHitTesting(isActive)
+                    .accessibilityHidden(!isActive)
+                    .zIndex(isActive ? 1 : 0)
                 }
-                .padding(Theme.Metric.windowPad)
+
+                if visitedModes.contains(.windowsWine) || store.platformMode == .windowsWine {
+                    let isActive = (store.platformMode == .windowsWine)
+                    ScrollView {
+                        VStack(spacing: Theme.Metric.gap) {
+                            if store.isRunningTask && !store.currentTaskTitle.contains("启动") {
+                                syncProgressBanner
+                            }
+                            HStack(alignment: .top, spacing: Theme.Metric.gap) {
+                                VStack(spacing: Theme.Metric.gap) {
+                                    windowsLocalBuildsCard
+                                    versionCard
+                                }
+                                .frame(maxWidth: .infinity)
+                                crossoverCard
+                                    .frame(width: 320)
+                            }
+                        }
+                        .padding(Theme.Metric.windowPad)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .opacity(isActive ? 1 : 0)
+                    .allowsHitTesting(isActive)
+                    .accessibilityHidden(!isActive)
+                    .zIndex(isActive ? 1 : 0)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if store.platformMode != .macLocalBuild {
                 if store.showLogDrawer {
@@ -265,35 +311,10 @@ struct LauncherView: View {
         }
         .background(Theme.canvasBackground)
         .onAppear {
-            store.localBuild.setActivePage(store.platformMode == .macLocalBuild, shareAppPath: store.macShareAppPath)
-            Task {
-                if store.platformMode == .macLocalBuild {
-                    await store.localBuild.refreshStatus(shareAppPath: store.macShareAppPath, userTriggered: false)
-                } else if store.platformMode == .macNative {
-                    await store.refreshMacStatus(alsoInspectRemote: false)
-                } else {
-                    if store.status == nil {
-                        await store.refreshStatus(workspace: workspaceRoot, alsoFetchRemote: true)
-                    } else {
-                        await store.refreshStatus(workspace: workspaceRoot, alsoFetchRemote: false)
-                    }
-                }
-            }
-        }
-        .onDisappear {
-            store.localBuild.setActivePage(false, shareAppPath: store.macShareAppPath)
+            activateModeIfNeeded(store.platformMode)
         }
         .onChange(of: store.platformMode) { _, newMode in
-            store.localBuild.setActivePage(newMode == .macLocalBuild, shareAppPath: store.macShareAppPath)
-            Task {
-                if newMode == .macLocalBuild {
-                    await store.localBuild.refreshStatus(shareAppPath: store.macShareAppPath, userTriggered: false)
-                } else if newMode == .macNative {
-                    await store.refreshMacStatus(alsoInspectRemote: false)
-                } else {
-                    await store.refreshStatus(workspace: workspaceRoot, alsoFetchRemote: store.status == nil)
-                }
-            }
+            activateModeIfNeeded(newMode)
         }
         .sheet(isPresented: $showPlayerLogSheet) {
             playerLogSheet
@@ -317,6 +338,29 @@ struct LauncherView: View {
         } message: {
             Text("将删除 \(store.status?.local.repo_dir ?? "当前分支打包目录") 下的全部已拉取包体和临时缓存以释放硬盘空间。不影响 CrossOver 容器、游戏存档与 P4 源码工作区。")
         }
+        .alert(
+            "确认删除此本地打包版？",
+            isPresented: Binding(
+                get: { pendingDeleteWinBuild != nil },
+                set: { if !$0 { pendingDeleteWinBuild = nil } }
+            ),
+            presenting: pendingDeleteWinBuild
+        ) { item in
+            Button("取消", role: .cancel) { pendingDeleteWinBuild = nil }
+            Button("删除并释放空间", role: .destructive) {
+                let target = item
+                pendingDeleteWinBuild = nil
+                Task {
+                    await store.purgeBuild(
+                        workspace: workspaceRoot,
+                        targetRepoDir: target.repo_dir,
+                        targetLabel: target.dir_name
+                    )
+                }
+            }
+        } message: { item in
+            Text("将永久删除 \(item.dir_name)（\(ByteCountFormatter.string(fromByteCount: item.size_bytes, countStyle: .file))，路径：\(item.repo_dir)），不影响其他分支包体、CrossOver 容器与 P4 源码工作区。")
+        }
         .alert("确认删除此 Mac 原生版本？", isPresented: $showMacPurgeConfirm) {
             Button("取消", role: .cancel) {}
             Button("删除并释放空间", role: .destructive) {
@@ -333,6 +377,28 @@ struct LauncherView: View {
         } message: {
             let pidText = store.localBuild.status?.active_build.pid.map { "PID \($0)" } ?? "当前构建"
             Text("将向 \(pidText) 及其子进程发送中止信号（SIGTERM）。已完成的增量 Library 缓存仍会保留。")
+        }
+    }
+
+    private func activateModeIfNeeded(_ mode: LauncherPlatformMode) {
+        visitedModes.insert(mode)
+        // 仅在首次进入某模式时初始化拉取；切换离开再返回时保持静默常驻，不重复刷新
+        if mode == .macLocalBuild || store.localBuild.isBuilding {
+            store.localBuild.setActivePage(true, shareAppPath: store.macShareAppPath)
+        }
+        guard !initializedModes.contains(mode) else { return }
+        initializedModes.insert(mode)
+        Task {
+            if mode == .macLocalBuild {
+                await store.localBuild.refreshStatus(shareAppPath: store.macShareAppPath, userTriggered: false)
+            } else if mode == .macNative {
+                await store.refreshMacStatus(alsoInspectRemote: false)
+                if store.localBuild.status == nil && !store.localBuild.buildWorkspacePath.isEmpty {
+                    await store.localBuild.refreshStatus(shareAppPath: store.macShareAppPath, userTriggered: false)
+                }
+            } else {
+                await store.refreshStatus(workspace: workspaceRoot, alsoFetchRemote: true)
+            }
         }
     }
 
@@ -742,35 +808,117 @@ struct LauncherView: View {
     private var macInstalledListCard: some View {
         let apps = store.installedMacApps
         let selectedPath = store.selectedMacApp?.path ?? ""
+        let builtArtifacts = store.localBuild.status?.artifacts ?? []
+        let totalSize = apps.reduce(Int64(0)) { $0 + $1.size_bytes }
         return Card(
-            title: "本机已安装版本列表",
+            title: "当前本地已有 .app 包",
             icon: "square.stack.3d.up.fill",
-            subtitle: "多版本共存于安装目录，选中后可启动、看日志或单独删除"
+            subtitle: "扫描安装目录 \(store.displayMacInstallDir)（兼容 Helper 拉取、本地部署及手工放入的 .app）"
         ) {
             HStack(spacing: 8) {
+                if !apps.isEmpty {
+                    Pill(
+                        text: "共 \(apps.count) 个 · \(ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file))",
+                        color: .purple
+                    )
+                }
                 Button {
-                    store.platformMode = .macLocalBuild
+                    let dir = store.effectiveMacInstallDir
+                    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(URL(fileURLWithPath: dir))
                 } label: {
-                    Label("去本地构建 / 分享", systemImage: "hammer")
+                    Label("打开目录", systemImage: "folder")
                         .font(.system(size: 11))
                 }
                 .controlSize(.small)
 
-                if !apps.isEmpty {
-                    Text("共 \(apps.count) 个版本")
+                Button {
+                    pickMacInstallDir()
+                } label: {
+                    Text("更改目录…")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
                 }
+                .controlSize(.small)
+                .disabled(store.isRunningTask)
+
+                Button {
+                    store.platformMode = .macLocalBuild
+                } label: {
+                    Label("本地构建", systemImage: "hammer")
+                        .font(.system(size: 11))
+                }
+                .controlSize(.small)
             }
         } content: {
             if apps.isEmpty {
-                HIGEmptyState(
-                    icon: "tray",
-                    title: "当前安装目录暂无 Mac 原生版本",
-                    caption: "你可以从上方输入局域网 URL 拉取，或在「Mac 本地构建」里把打好的包点击「部署到本机」。"
-                )
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 20)
+                VStack(spacing: 12) {
+                    HIGEmptyState(
+                        icon: "tray",
+                        title: "当前安装目录暂无 Mac 原生 .app",
+                        caption: "目录 \(store.displayMacInstallDir) 中未扫描到 .app 包。可更改目录、从下方局域网拉取，或一键部署本机已有构建产物。"
+                    )
+                    .frame(maxWidth: .infinity)
+
+                    if !builtArtifacts.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "hammer.circle.fill")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.purple)
+                                Text("检测到本机「Mac 本地构建」已有 \(builtArtifacts.count) 个可用 .app 包：")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Spacer()
+                            }
+                            ForEach(builtArtifacts.prefix(3)) { art in
+                                let artCl = art.cl ?? ""
+                                let artTs = String(art.modified_iso.prefix(16)).replacingOccurrences(of: "T", with: " ")
+                                HStack(spacing: 8) {
+                                    Text(art.package_name)
+                                        .font(Theme.monoSmall)
+                                        .fontWeight(.semibold)
+                                        .lineLimit(1)
+                                    if !artCl.isEmpty {
+                                        Pill(text: "CL\(artCl)", color: .blue)
+                                    }
+                                    Text("\(LocalBuildStore.formatBytes(art.size_bytes)) · \(artTs)")
+                                        .font(Theme.monoSmall)
+                                        .foregroundStyle(.secondary)
+                                    Spacer(minLength: 6)
+                                    Button("直接启动") {
+                                        Task { await store.launchMacApp(appPath: art.path) }
+                                    }
+                                    .controlSize(.mini)
+                                    .disabled(store.isRunningTask)
+                                    Button("部署到此目录") {
+                                        Task {
+                                            await store.deployLocalBuildToMacInstallDir(
+                                                appPath: art.path,
+                                                cl: artCl,
+                                                buildTimestamp: art.build_timestamp ?? "",
+                                                packageName: art.package_name
+                                            )
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.mini)
+                                    .disabled(store.isRunningTask || store.isDeployingLocalApp)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .background(Theme.wellBackground)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Metric.innerRadius, style: .continuous))
+                            }
+                        }
+                        .padding(10)
+                        .background(Color.purple.opacity(0.05))
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Metric.innerRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Theme.Metric.innerRadius, style: .continuous)
+                                .strokeBorder(Color.purple.opacity(0.20), lineWidth: 1)
+                        )
+                    }
+                }
+                .padding(.vertical, 6)
             } else {
                 VStack(spacing: 6) {
                     ForEach(apps) { item in
@@ -788,22 +936,36 @@ struct LauncherView: View {
                                     if let cl = item.cl, !cl.isEmpty {
                                         Pill(text: "CL\(cl)", color: .blue)
                                     }
-                                    Pill(
-                                        text: item.isLocalBuildSource ? "本地构建" : "局域网拉取",
-                                        color: item.isLocalBuildSource ? .purple : .teal
-                                    )
+                                    Pill(text: item.sourceKindLabel, color: item.sourceKindColor)
+                                    if isSelected {
+                                        Pill(text: "当前选中", color: .accentColor)
+                                    }
                                     if item.running {
                                         Pill(text: "运行中", color: .green)
                                     }
                                 }
-                                Text("\(item.app_name) · v\(item.version) · \(ByteCountFormatter.string(fromByteCount: item.size_bytes, countStyle: .file)) · \(item.installed_at ?? "—")")
+                                Text("\(item.app_name) · v\(item.version)\((item.build_tag ?? "").isEmpty ? "" : " · \(item.build_tag!)")\((item.build_profile ?? "").isEmpty ? "" : " (\(item.build_profile!))")")
                                     .font(Theme.monoSmall)
+                                    .foregroundStyle(.primary.opacity(0.85))
+                                    .textSelection(.enabled)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text("\(ByteCountFormatter.string(fromByteCount: item.size_bytes, countStyle: .file)) · 更新 \(item.displayUpdatedAt) · \(Theme.shortenPath(item.path, keep: 3))")
+                                    .font(.system(size: 10, design: .monospaced))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                                    .help(item.path)
                             }
 
                             Spacer(minLength: 8)
+
+                            if !isSelected {
+                                Button("切为当前") {
+                                    store.selectedMacAppPath = item.path
+                                }
+                                .controlSize(.small)
+                            }
 
                             if item.running {
                                 Button("强杀") {
@@ -944,6 +1106,213 @@ struct LauncherView: View {
             .padding(.vertical, 7)
             .background(color.opacity(0.10))
             Divider()
+        }
+    }
+
+    /// 按 (branch, revision) 结合本地元数据与已加载远端 revisions 列表补齐 CL 与完整流水线串
+    private func resolvedWinBuildMeta(_ item: LauncherLocalBuildItem) -> (cl: String, note: String, isDev: Bool, isRelease: Bool, buildTime: String) {
+        var cl = (item.cl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var note = (item.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var isDev = item.isDev
+        var isRel = item.isRelease
+        var buildTime = (item.build_time ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let sameBranch = item.is_active
+            || store.selectedBranch == item.branch
+            || store.selectedBranch.hasSuffix("/\(item.branch)")
+        if sameBranch, !item.revision.isEmpty,
+           let matched = store.revisions.first(where: { $0.revision == item.revision }) {
+            if cl.isEmpty, let rc = matched.changelist, !rc.isEmpty { cl = rc }
+            if note.isEmpty, !matched.message.isEmpty { note = matched.message }
+            if !isDev && !isRel {
+                isDev = matched.isDev
+                isRel = matched.isRelease
+            }
+            if buildTime.isEmpty, !matched.date.isEmpty { buildTime = matched.date }
+        }
+        return (cl, note, isDev, isRel, buildTime)
+    }
+
+    // MARK: - Left Top Card: Local Existing Windows Packages
+
+    private var windowsLocalBuildsCard: some View {
+        let builds = store.localWinBuilds
+        let totalBytes = builds.reduce(Int64(0)) { $0 + $1.size_bytes }
+
+        return Card(
+            title: "当前本地已有打包版",
+            icon: "externaldrive.fill.badge.checkmark",
+            subtitle: "实时扫描目录 \(displayStoragePath)（包含全部已拉取分支与手工放入的包）"
+        ) {
+            HStack(spacing: 6) {
+                if !builds.isEmpty {
+                    Pill(
+                        text: "共 \(builds.count) 个 · \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))",
+                        color: .purple
+                    )
+                }
+                Button {
+                    let root = store.storageRoot.isEmpty
+                        ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Games/XYY_Client_Builds").path
+                        : store.storageRoot
+                    try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(URL(fileURLWithPath: root))
+                } label: {
+                    Label("打开目录", systemImage: "folder")
+                        .font(.system(size: 11))
+                }
+                .controlSize(.small)
+
+                Button("更改…") {
+                    pickStorageRoot()
+                }
+                .controlSize(.small)
+                .disabled(store.isRunningTask)
+            }
+        } content: {
+            if store.loadingStatus && store.status == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在扫描本地存放目录…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
+            } else if builds.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "tray")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                    Text("目录 \(displayStoragePath) 下暂无已存在的 Windows 打包版，可在下方选择分支与版本后点击右上角拉取。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.vertical, 6)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(builds) { item in
+                        let meta = resolvedWinBuildMeta(item)
+                        let fullPipelineLine: String = {
+                            var segs: [String] = []
+                            if !meta.cl.isEmpty { segs.append("CL\(meta.cl)") }
+                            if !meta.note.isEmpty { segs.append(meta.note) }
+                            else if let pn = item.pipeline_note, !pn.isEmpty { segs.append(pn) }
+                            return segs.joined(separator: " ")
+                        }()
+                        let appVer = (item.app_version ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+                        HStack(spacing: 10) {
+                            Image(systemName: item.is_active ? "checkmark.circle.fill" : "shippingbox.fill")
+                                .font(.system(size: 14))
+                                .foregroundStyle(item.is_active ? Color.accentColor : Color.purple.opacity(0.8))
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(item.branch.isEmpty ? item.dir_name : item.branch)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .lineLimit(1)
+                                    if !item.revision.isEmpty {
+                                        Pill(text: "r\(item.revision)", color: .indigo)
+                                    }
+                                    if !meta.cl.isEmpty {
+                                        Pill(text: "CL\(meta.cl)", color: .teal)
+                                    }
+                                    if meta.isDev {
+                                        Pill(text: "Dev", color: .blue)
+                                    } else if meta.isRelease {
+                                        Pill(text: "Rel", color: .green)
+                                    }
+                                    if item.is_active {
+                                        Pill(text: "当前分支", color: .accentColor)
+                                    }
+                                    if !item.has_manifest {
+                                        Pill(text: "本地目录", color: .orange)
+                                    }
+                                    if item.running {
+                                        Pill(text: "运行中", color: .green)
+                                    }
+                                    if !item.exec_exists {
+                                        Pill(text: "缺可执行文件", color: .red)
+                                    }
+                                }
+                                if !fullPipelineLine.isEmpty {
+                                    Text(fullPipelineLine)
+                                        .font(Theme.monoSmall)
+                                        .foregroundStyle(.primary.opacity(0.88))
+                                        .textSelection(.enabled)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help(fullPipelineLine)
+                                }
+                                Text(
+                                    [
+                                        appVer.isEmpty ? nil : "v\(appVer)",
+                                        ByteCountFormatter.string(fromByteCount: item.size_bytes, countStyle: .file),
+                                        meta.buildTime.isEmpty ? nil : "构建 \(meta.buildTime)",
+                                        (item.updated_at ?? "").isEmpty ? nil : "安装 \(item.updated_at!)",
+                                        Theme.shortenPath(item.repo_dir, keep: 2),
+                                    ].compactMap { $0 }.joined(separator: " · ")
+                                )
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help([item.repo_dir, fullPipelineLine, appVer.isEmpty ? "" : "客户端版本 v\(appVer)"].filter { !$0.isEmpty }.joined(separator: "\n"))
+                            }
+
+                            Spacer(minLength: 6)
+
+                            if !item.is_active {
+                                Button("切为当前") {
+                                    Task { await store.switchToLocalWinBuild(item, workspace: workspaceRoot) }
+                                }
+                                .controlSize(.small)
+                                .disabled(store.isRunningTask)
+                            }
+
+                            if item.running {
+                                Button("强杀") {
+                                    Task { await store.killGame(workspace: workspaceRoot) }
+                                }
+                                .controlSize(.small)
+                            } else {
+                                Button("启动") {
+                                    Task {
+                                        await store.launchGame(
+                                            workspace: workspaceRoot,
+                                            repoDir: item.repo_dir,
+                                            labelOverride: item.shortTitle
+                                        )
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(store.isRunningTask || !item.exec_exists || !store.isActiveEngineReady)
+                            }
+
+                            Button("访达") {
+                                NSWorkspace.shared.open(URL(fileURLWithPath: item.repo_dir))
+                            }
+                            .controlSize(.small)
+
+                            Button("删除", role: .destructive) {
+                                pendingDeleteWinBuild = item
+                            }
+                            .controlSize(.small)
+                            .disabled(item.running || store.isRunningTask)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(item.is_active ? Color.accentColor.opacity(0.08) : Theme.wellBackground)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Metric.innerRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Theme.Metric.innerRadius, style: .continuous)
+                                .strokeBorder(item.is_active ? Color.accentColor.opacity(0.42) : Theme.border, lineWidth: 1)
+                        )
+                    }
+                }
+            }
         }
     }
 

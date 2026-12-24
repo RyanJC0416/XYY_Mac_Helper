@@ -12,6 +12,7 @@ struct SubmitView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.openWindow) private var openWindow
     @State private var tab: SubmitTabMode = .submit
+    @State private var visitedTabs: Set<SubmitTabMode> = [.submit]
 
     @State private var info: SubmitInfoResult? = nil
     @State private var loadingInfo: Bool = false
@@ -107,11 +108,30 @@ struct SubmitView: View {
                         Divider()
                     }
 
-                    Group {
-                        switch tab {
-                        case .submit: submitTabBody
-                        case .reconcile: reconcileTabBody
-                        case .sync: syncTabBody
+                    ZStack {
+                        if visitedTabs.contains(.submit) || tab == .submit {
+                            submitTabBody
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .opacity(tab == .submit ? 1 : 0)
+                                .allowsHitTesting(tab == .submit)
+                                .accessibilityHidden(tab != .submit)
+                                .zIndex(tab == .submit ? 1 : 0)
+                        }
+                        if visitedTabs.contains(.reconcile) || tab == .reconcile {
+                            reconcileTabBody
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .opacity(tab == .reconcile ? 1 : 0)
+                                .allowsHitTesting(tab == .reconcile)
+                                .accessibilityHidden(tab != .reconcile)
+                                .zIndex(tab == .reconcile ? 1 : 0)
+                        }
+                        if visitedTabs.contains(.sync) || tab == .sync {
+                            syncTabBody
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .opacity(tab == .sync ? 1 : 0)
+                                .allowsHitTesting(tab == .sync)
+                                .accessibilityHidden(tab != .sync)
+                                .zIndex(tab == .sync ? 1 : 0)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -128,7 +148,16 @@ struct SubmitView: View {
         }
         .background(Theme.canvasBackground)
         .onAppear {
+            visitedTabs.insert(tab)
             if info == nil && !loadingInfo {
+                refreshAll()
+            }
+        }
+        .onChange(of: tab) { _, newTab in
+            visitedTabs.insert(newTab)
+        }
+        .onChange(of: state.submitExternalRefreshToken) { _, _ in
+            if !loadingInfo && !state.submitLogStore.isRunning {
                 refreshAll()
             }
         }
@@ -1555,12 +1584,25 @@ private struct SubmitLogPane: View {
                                 .foregroundStyle(.secondary)
                         } else {
                             ForEach(store.logs) { entry in
-                                Text("[\(entry.ts)] \(entry.message)")
-                                    .font(Theme.monoSmall)
-                                    .foregroundStyle(entry.color)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .id(entry.id)
+                                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                    Text("[\(entry.ts)]")
+                                        .font(Theme.monoSmall)
+                                        .foregroundStyle(.tertiary)
+                                    if entry.isAgent {
+                                        Text("Agent")
+                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(Color.indigo)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.indigo.opacity(0.14)))
+                                    }
+                                    Text(entry.message)
+                                        .font(Theme.monoSmall)
+                                        .foregroundStyle(entry.color)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .id(entry.id)
                             }
                         }
                     }

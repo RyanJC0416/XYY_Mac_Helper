@@ -73,6 +73,8 @@ private struct QagmContentView: View {
     @Binding var activeTab: QagmModuleTab
     @Binding var showConnPopover: Bool
     let onOpenFloat: () -> Void
+    @State private var visitedTabs: Set<QagmModuleTab> = [.gm]
+    @State private var hasStartedSession: Bool = false
 
     private var connectionSubtitle: String {
         guard let st = store.status, st.running else {
@@ -215,17 +217,42 @@ private struct QagmContentView: View {
             }
         )
         .onAppear {
-            store.seedWorkspaceContextIfNeeded(workspaceRoot: workspaceRoot)
-            store.startHeartbeat()
+            visitedTabs.insert(activeTab)
+            if !hasStartedSession {
+                hasStartedSession = true
+                store.seedWorkspaceContextIfNeeded(workspaceRoot: workspaceRoot)
+                store.startHeartbeat()
+            }
+        }
+        .onChange(of: activeTab) { _, newTab in
+            visitedTabs.insert(newTab)
         }
         .onDisappear {
-            store.stopAllPolling()
+            if isFloatingWindow {
+                store.stopAllPolling()
+            }
+        }
+    }
+
+    private var activeWorkspace: some View {
+        ZStack {
+            ForEach(QagmModuleTab.allCases) { tab in
+                if visitedTabs.contains(tab) || activeTab == tab {
+                    let isActive = (activeTab == tab)
+                    qagmTabView(for: tab)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(isActive ? 1 : 0)
+                        .allowsHitTesting(isActive)
+                        .accessibilityHidden(!isActive)
+                        .zIndex(isActive ? 1 : 0)
+                }
+            }
         }
     }
 
     @ViewBuilder
-    private var activeWorkspace: some View {
-        switch activeTab {
+    private func qagmTabView(for tab: QagmModuleTab) -> some View {
+        switch tab {
         case .gm: QagmGmWorkspace(store: store)
         case .combat: QagmCombatWorkspace(store: store)
         case .npc: QagmNpcWorkspace(store: store)

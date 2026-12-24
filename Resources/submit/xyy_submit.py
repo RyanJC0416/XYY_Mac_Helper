@@ -31,6 +31,10 @@ _RESOURCES_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _RESOURCES_DIR not in sys.path:
     sys.path.insert(0, _RESOURCES_DIR)
 import p4_helper
+try:
+    import agent_event_log
+except Exception:
+    agent_event_log = None
 
 
 SUBMIT_TOOL_TAG = "[Submit By SubmitTool]"
@@ -191,12 +195,35 @@ MAX_ARG_BYTES = 5500
 # ---------------------------------------------------------------------------
 
 class EventEmitter:
-    def __init__(self, stream: bool = False):
+    def __init__(self, stream: bool = False, agent_action: str = ""):
         self.stream = stream
+        self.agent_action = agent_action
+        self._agent_result_emitted = False
         self._lock = threading.Lock()
         self.logs: list[str] = []
 
     def emit(self, event: str, **payload: Any) -> None:
+        if agent_event_log is not None:
+            if event == "log":
+                agent_event_log.emit_agent_event(
+                    module="submit",
+                    action=self.agent_action or "submit",
+                    event="log",
+                    level=str(payload.get("level") or "INFO"),
+                    message=str(payload.get("message") or ""),
+                )
+            elif event == "result":
+                self._agent_result_emitted = True
+                ok = payload.get("success")
+                msg = str(payload.get("message") or payload.get("error") or ("执行完成" if ok else "执行失败"))
+                agent_event_log.emit_agent_event(
+                    module="submit",
+                    action=self.agent_action or "submit",
+                    event="result",
+                    level="OK" if ok else "FAIL",
+                    message=msg,
+                    success=ok,
+                )
         if self.stream:
             obj = {"event": event, **payload}
             line = json.dumps(obj, ensure_ascii=False)
@@ -2608,6 +2635,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         p4client=args.client or None,
     )
 
+    agent_tracked = args.cmd not in ("info", "list-cls", "cl-detail", "reconcile-preview")
+    emitter: Optional[EventEmitter] = None
+    if agent_tracked and agent_event_log is not None:
+        agent_event_log.emit_agent_event(
+            module="submit",
+            action=args.cmd,
+            event="start",
+            level="INFO",
+            message=f"▶ xyy-submit {args.cmd}",
+        )
+
     try:
         if args.cmd == "info":
             res = cmd_info(p4, args.check_server)
@@ -2637,18 +2675,18 @@ def main(argv: Optional[list[str]] = None) -> int:
             res = cmd_reconcile_apply(p4, args.target_cl, args.new_desc, items)
         elif args.cmd == "sync-paths":
             paths = [str(x) for x in _load_json_list_arg(args.paths_json)] if args.paths_json else None
-            emitter = EventEmitter(stream=args.stream)
+            emitter = EventEmitter(stream=args.stream, agent_action=args.cmd)
             res = cmd_sync_paths(p4, args.preset, paths, args.force, emitter)
             if args.stream:
                 return 0 if res.get("success") else 1
         elif args.cmd == "sync-force-files":
             items = list(_load_json_list_arg(args.files_json))
-            emitter = EventEmitter(stream=args.stream)
+            emitter = EventEmitter(stream=args.stream, agent_action=args.cmd)
             res = cmd_sync_force_files(p4, items, not args.no_backup, emitter)
             if args.stream:
                 return 0 if res.get("success") else 1
         elif args.cmd == "submit":
-            emitter = EventEmitter(stream=args.stream)
+            emitter = EventEmitter(stream=args.stream, agent_action=args.cmd)
             fence = SubmitControlFence()
             mcls = [x.strip() for x in args.multi_cls.split(",") if x.strip()]
             res = cmd_submit(
@@ -2668,12 +2706,33 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             raise P4Error(f"Unknown subcommand: {args.cmd}")
 
+        if agent_tracked and agent_event_log is not None and not (emitter and emitter._agent_result_emitted):
+            ok = bool(res.get("success", True))
+            msg = str(res.get("message") or (f"xyy-submit {args.cmd} 完成" if ok else f"xyy-submit {args.cmd} 失败"))
+            agent_event_log.emit_agent_event(
+                module="submit",
+                action=args.cmd,
+                event="result",
+                level="OK" if ok else "FAIL",
+                message=msg,
+                success=ok,
+            )
+
         sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2 if not args.json else None) + "\n")
         if args.cmd == "sync-force-files" and args.json:
             return 0
         return 0 if res.get("success", True) else 1
     except Exception as e:
         err_obj = {"success": False, "error": str(e), "message": str(e)}
+        if agent_tracked and agent_event_log is not None and not (emitter and emitter._agent_result_emitted):
+            agent_event_log.emit_agent_event(
+                module="submit",
+                action=args.cmd,
+                event="result",
+                level="FAIL",
+                message=str(e),
+                success=False,
+            )
         if getattr(args, "stream", False):
             sys.stdout.write(json.dumps({"event": "result", **err_obj}, ensure_ascii=False) + "\n")
         else:

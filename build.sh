@@ -24,7 +24,7 @@ done < <(find Sources -name '*.swift' -print0)
 
 swiftc -O -target arm64-apple-macos15 -parse-as-library \
   -Xfrontend -disable-sandbox \
-  -framework SwiftUI -framework AppKit -framework Foundation -framework UserNotifications -framework WebKit \
+  -framework SwiftUI -framework AppKit -framework Foundation -framework UserNotifications \
   -o "$APP/Contents/MacOS/$NAME" "${SWIFT_SOURCES[@]}"
 
 echo "Building xyy-pinfo…"
@@ -36,6 +36,9 @@ cp kill-unity.sh "$APP/Contents/Resources/"
 chmod +x "$APP/Contents/Resources/kill-unity.sh"
 if [ -f "Resources/p4_helper.py" ]; then
   cp Resources/p4_helper.py "$APP/Contents/Resources/"
+fi
+if [ -f "Resources/agent_event_log.py" ]; then
+  cp Resources/agent_event_log.py "$APP/Contents/Resources/"
 fi
 
 # Bundle standalone arm64 p4 CLI inside App so colleagues need zero external p4 install
@@ -96,11 +99,6 @@ if [ -d "Resources/bincmd" ]; then
   cp -R Resources/bincmd/* "$APP/Contents/Resources/bincmd/"
 fi
 
-if [ -d "Resources/skill_damage" ]; then
-  mkdir -p "$APP/Contents/Resources/skill_damage"
-  cp -R Resources/skill_damage/* "$APP/Contents/Resources/skill_damage/"
-fi
-
 echo "Writing Info.plist…"
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -113,7 +111,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key><string>XYY_Mac_Helper</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleShortVersionString</key><string>2.18.14</string>
+    <key>CFBundleShortVersionString</key><string>2.18.16</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
