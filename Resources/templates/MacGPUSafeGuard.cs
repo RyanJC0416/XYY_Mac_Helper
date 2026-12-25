@@ -1198,7 +1198,8 @@ namespace Performance.MacGPU
 
             int oldLoad = pre != null ? pre.loadPerFrame : 0;
             int oldNode = pre != null ? (int)pre.nodeNumPerChunk : 0;
-            var oldQual = pre != null ? pre.qualityLevel : VolumetricCloudsPrecomputeSettings.QUALITY_LEVEL.High;
+            var qualField = pre != null ? FindField(pre.GetType(), "qualityLevel") : null;
+            string oldQual = qualField != null ? (qualField.GetValue(pre)?.ToString() ?? "-") : "n/a";
             var oldDs = rm != null ? rm.downSampleMode : CloudsDownSampleMode.Half;
 
             if (pre != null)
@@ -1209,13 +1210,13 @@ namespace Performance.MacGPU
                 {
                     pre.nodeNumPerChunk = VolumetricCloudsPrecomputeSettings.NODE_NUMS._32;
                     pre.level0NodeSize = 4f;
-                    pre.qualityLevel = VolumetricCloudsPrecomputeSettings.QUALITY_LEVEL.Low;
+                    SetEnumFieldIfPresent(pre, qualField, "Low");
                 }
                 else if (tier == 2)
                 {
                     pre.nodeNumPerChunk = VolumetricCloudsPrecomputeSettings.NODE_NUMS._64;
                     pre.level0NodeSize = 4f;
-                    pre.qualityLevel = VolumetricCloudsPrecomputeSettings.QUALITY_LEVEL.Mid;
+                    SetEnumFieldIfPresent(pre, qualField, "Mid");
                 }
                 if (pre.loadPerFrame > targetLoad)
                     pre.loadPerFrame = targetLoad;
@@ -1250,14 +1251,25 @@ namespace Performance.MacGPU
             if (!s_cloudCapLogged)
             {
                 s_cloudCapLogged = true;
+                string newQual = qualField != null ? (qualField.GetValue(pre)?.ToString() ?? "-") : "n/a";
                 Debug.Log($"[MacGPUSafeGuard] 已启用 Mac 体积云四层适配（仅内存）："
                           + $"active={anyActive}, 预计算 tier={tier}({oldNode}³→{(pre != null ? (int)pre.nodeNumPerChunk : 0)}³, "
-                          + $"qual {oldQual}→{(pre != null ? pre.qualityLevel.ToString() : "-")}, "
+                          + $"qual {oldQual}→{newQual}, "
                           + $"load/frame {oldLoad}→{(pre != null ? pre.loadPerFrame : 0)}, "
                           + $"objVdbPreLight={(pre != null && pre.objectVdbLightingEnable)}), "
                           + $"追踪降采样 {oldDs}→{(rm != null ? rm.downSampleMode.ToString() : "-")}, "
                           + $"光步≤{maxLightSteps}, worldVdbOff={worldVdbOff}");
             }
+        }
+
+        private static void SetEnumFieldIfPresent(object target, System.Reflection.FieldInfo field, string enumName)
+        {
+            if (target == null || field == null || !field.FieldType.IsEnum) return;
+            try
+            {
+                field.SetValue(target, Enum.Parse(field.FieldType, enumName, ignoreCase: true));
+            }
+            catch { }
         }
 
 #if UNITY_EDITOR
