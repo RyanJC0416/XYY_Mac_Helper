@@ -83,6 +83,94 @@ enum P4Runtime {
         return authErrorMarkers.contains { low.contains($0) }
     }
 
+    // MARK: - Perforce Wildcard Path Codec (%, @, #, *)
+
+    private static let revSuffixRegex = try! NSRegularExpression(pattern: "#(?:\\d+|none|head)$", options: [.caseInsensitive])
+    private static let unescapeRegex = try! NSRegularExpression(pattern: "%(25|40|23|2[aA])", options: [])
+    private static let depotSafeRegex = try! NSRegularExpression(pattern: "%(?:25|40|23|2[aA])|([%@#\\*])", options: [])
+
+    static func stripP4Rev(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ns = trimmed as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        return revSuffixRegex.stringByReplacingMatches(in: trimmed, options: [], range: range, withTemplate: "")
+    }
+
+    /// Escape a LITERAL (unescaped) local filesystem path into Perforce wildcard syntax once.
+    static func escapeP4Path(_ rawPath: String) -> String {
+        rawPath
+            .replacingOccurrences(of: "%", with: "%25")
+            .replacingOccurrences(of: "@", with: "%40")
+            .replacingOccurrences(of: "#", with: "%23")
+            .replacingOccurrences(of: "*", with: "%2A")
+    }
+
+    /// Single-pass lossless unescape from Perforce depot syntax (%40/%23/%2A/%25) to literal path.
+    static func unescapeP4Path(_ p4Path: String) -> String {
+        guard p4Path.contains("%") else { return p4Path }
+        let ns = p4Path as NSString
+        let matches = unescapeRegex.matches(in: p4Path, options: [], range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return p4Path }
+        var out = ""
+        var cursor = 0
+        for m in matches {
+            if m.range.location > cursor {
+                out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            }
+            let code = ns.substring(with: m.range(at: 1)).lowercased()
+            switch code {
+            case "25": out += "%"
+            case "40": out += "@"
+            case "23": out += "#"
+            case "2a": out += "*"
+            default: out += ns.substring(with: m.range)
+            }
+            cursor = m.range.location + m.range.length
+        }
+        if cursor < ns.length {
+            out += ns.substring(from: cursor)
+        }
+        return out
+    }
+
+    /// Convert a depot (`//...`) or literal local path into a safe single-escaped P4 file argument
+    /// without double-escaping existing %40/%23/%2A/%25 tokens in depot paths.
+    static func toP4FileArg(_ path: String) -> String {
+        let cleaned = stripP4Rev(path)
+        guard !cleaned.isEmpty else { return "" }
+        if !cleaned.hasPrefix("//") {
+            return escapeP4Path(cleaned)
+        }
+        let ns = cleaned as NSString
+        let matches = depotSafeRegex.matches(in: cleaned, options: [], range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return cleaned }
+        var out = ""
+        var cursor = 0
+        for m in matches {
+            if m.range.location > cursor {
+                out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            }
+            let rawRange = m.range(at: 1)
+            if rawRange.location != NSNotFound {
+                let ch = ns.substring(with: rawRange)
+                switch ch {
+                case "%": out += "%25"
+                case "@": out += "%40"
+                case "#": out += "%23"
+                case "*": out += "%2A"
+                default: out += ch
+                }
+            } else {
+                out += ns.substring(with: m.range)
+            }
+            cursor = m.range.location + m.range.length
+        }
+        if cursor < ns.length {
+            out += ns.substring(from: cursor)
+        }
+        return out
+    }
+
     static func userFromTickets(for p4Port: String, ticketsPath: String? = nil) -> String {
         guard !p4Port.isEmpty else { return "" }
         let path = ticketsPath ?? (NSHomeDirectory() + "/.p4tickets")
@@ -410,13 +498,9 @@ struct P4Manager {
     }
 
     /// Perforce treats %, @, #, * as revision/wildcard specifiers in file args.
-    /// Escape them for edit / files / fstat so paths under UserPackages/...@14.0.12 work.
+    /// Delegates to `P4Runtime.toP4FileArg` so local paths get escaped once and depot paths are never double-escaped.
     private static func escapeP4Path(_ path: String) -> String {
-        path
-            .replacingOccurrences(of: "%", with: "%25")
-            .replacingOccurrences(of: "@", with: "%40")
-            .replacingOccurrences(of: "#", with: "%23")
-            .replacingOccurrences(of: "*", with: "%2A")
+        P4Runtime.toP4FileArg(path)
     }
 
     func edit(file: String, changelist: String) -> ShellResult {

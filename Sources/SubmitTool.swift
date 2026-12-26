@@ -96,7 +96,7 @@ struct SubmitFileItem: Codable, Identifiable, Hashable {
     let otherOpen: String
 
     var id: String { depotFile }
-    var fileName: String { (depotFile as NSString).lastPathComponent }
+    var fileName: String { (streamPath as NSString).lastPathComponent }
 }
 
 struct SubmitShelvedItem: Codable, Identifiable, Hashable {
@@ -153,7 +153,7 @@ struct SubmitReconcileItem: Codable, Identifiable, Hashable {
     let is_binary_artifact: Bool
 
     var id: String { depotFile }
-    var fileName: String { (depotFile as NSString).lastPathComponent }
+    var fileName: String { (streamPath as NSString).lastPathComponent }
 }
 
 struct SubmitReconcilePreviewResult: Codable {
@@ -413,13 +413,26 @@ final class SubmitLogStore: ObservableObject {
 
     func removeSyncConflicts(_ depotFiles: Set<String>) {
         guard !depotFiles.isEmpty else { return }
-        let lowered = Set(depotFiles.map { $0.lowercased() })
-        syncConflicts.removeAll { lowered.contains($0.depotFile.lowercased()) || lowered.contains($0.id.lowercased()) }
+        var lowered = Set<String>()
+        for f in depotFiles {
+            lowered.insert(f.lowercased())
+            lowered.insert(P4Runtime.unescapeP4Path(f).lowercased())
+        }
+        syncConflicts.removeAll { item in
+            lowered.contains(item.depotFile.lowercased())
+                || lowered.contains(P4Runtime.unescapeP4Path(item.depotFile).lowercased())
+                || lowered.contains(item.id.lowercased())
+        }
     }
 
     func markSyncConflictFailed(depotFile: String, reason: String) {
         let low = depotFile.lowercased()
-        if let idx = syncConflicts.firstIndex(where: { $0.depotFile.lowercased() == low || $0.id.lowercased() == low }) {
+        let unescLow = P4Runtime.unescapeP4Path(depotFile).lowercased()
+        if let idx = syncConflicts.firstIndex(where: {
+            $0.depotFile.lowercased() == low
+                || P4Runtime.unescapeP4Path($0.depotFile).lowercased() == unescLow
+                || $0.id.lowercased() == low
+        }) {
             syncConflicts[idx].reason = reason
         }
     }

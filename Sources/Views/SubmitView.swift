@@ -1481,18 +1481,25 @@ struct SubmitView: View {
                 if let bdir = res.backup_dir, !bdir.isEmpty {
                     state.submitLogStore.appendLog(level: "INFO", message: "本地冲突文件已备份至：\(bdir)")
                 }
-                let okSet = Set(res.succeeded.map { $0.lowercased() })
+                var okSet = Set<String>()
+                for sp in res.succeeded {
+                    okSet.insert(sp.lowercased())
+                    okSet.insert(P4Runtime.unescapeP4Path(sp).lowercased())
+                }
                 if !okSet.isEmpty {
                     state.submitLogStore.removeSyncConflicts(Set(res.succeeded))
                     for sp in res.succeeded {
-                        state.submitLogStore.appendLog(level: "OK", message: "已强制更新：\(sp)")
+                        state.submitLogStore.appendLog(level: "OK", message: "已强制更新：\(P4Runtime.unescapeP4Path(sp))")
                     }
-                    let removedIds = chosen.filter { okSet.contains($0.depotFile.lowercased()) }.map(\.id)
+                    let removedIds = chosen.filter {
+                        okSet.contains($0.depotFile.lowercased())
+                            || okSet.contains(P4Runtime.unescapeP4Path($0.depotFile).lowercased())
+                    }.map(\.id)
                     selectedSyncConflicts.subtract(removedIds)
                 }
                 for failItem in res.failed {
                     state.submitLogStore.markSyncConflictFailed(depotFile: failItem.depotFile, reason: failItem.reason)
-                    state.submitLogStore.appendLog(level: "FAIL", message: "Force Get 失败 \(failItem.depotFile)：\(failItem.reason)")
+                    state.submitLogStore.appendLog(level: "FAIL", message: "Force Get 失败 \(P4Runtime.unescapeP4Path(failItem.depotFile))：\(failItem.reason)")
                 }
                 let summary = res.message ?? "Force Get 完成"
                 state.submitLogStore.appendLog(level: res.success ? "OK" : (res.updated_count > 0 ? "WARN" : "FAIL"), message: summary)

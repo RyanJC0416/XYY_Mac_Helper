@@ -23,9 +23,15 @@ import json
 import os
 import re
 import socket
+import sys
 import time
 from datetime import datetime
 from typing import Any, Optional
+
+_RES_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _RES_DIR not in sys.path:
+    sys.path.insert(0, _RES_DIR)
+import p4_helper  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Constants & Matchers
@@ -55,13 +61,8 @@ CONFLICT_MARKERS = (
 
 
 def escape_p4_path(path: str) -> str:
-    """Escape Perforce wildcards (%, @, #, *) in literal depot/local paths."""
-    return (
-        path.replace("%", "%25")
-        .replace("@", "%40")
-        .replace("#", "%23")
-        .replace("*", "%2A")
-    )
+    """Convert a depot or local path into a safe single-escaped P4 arg (no double-escaping %40 -> %2540)."""
+    return p4_helper.to_p4_file_arg(path)
 
 
 def local_host_candidates(info: Optional[dict[str, Any]] = None) -> set[str]:
@@ -917,7 +918,7 @@ def cmd_merge_preflight(
             file_items.append({
                 "depotFile": df,
                 "targetDepotFile": dst_file,
-                "relPath": rel,
+                "relPath": p4_helper.unescape_p4_path(rel),
                 "action": f.get("action", ""),
                 "rev": src_rev,
                 "type": f.get("type", ""),

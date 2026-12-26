@@ -1189,7 +1189,7 @@ def build_consistency_snapshot(
             tmp_dir = tempfile.mkdtemp(prefix="xyy_shelf_hash_")
             tmp_out = os.path.join(tmp_dir, "payload.bin")
             try:
-                p4.run_text(["print", "-q", "-o", tmp_out, f"{dp}@={cl}"], timeout=60)
+                p4.run_text(["print", "-q", "-o", tmp_out, f"{p4_helper.to_p4_file_arg(dp)}@={cl}"], timeout=60)
                 if not os.path.isfile(tmp_out):
                     raise ConsistencyError(f"无法读取 shelve 文件内容校验摘要: {dp}@={cl}")
                 digest = compute_file_md5(tmp_out)
@@ -1239,7 +1239,7 @@ def backup_files_to_app_support(
     for dp, cf in items:
         if not cf or not os.path.exists(cf):
             raise ConsistencyError(f"备份失败：找不到本地文件 {cf or dp}")
-        rel = dp.lstrip("/").replace("/", os.sep)
+        rel = p4_helper.unescape_p4_path(dp).lstrip("/").replace("/", os.sep)
         dst = os.path.join(batch_dir, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(cf, dst)
@@ -1303,9 +1303,7 @@ def _replace_spec_description(raw_spec: str, new_desc: str) -> str:
 
 
 def to_stream_relative(depot_file: str, stream_root: str) -> str:
-    if stream_root and depot_file.lower().startswith(stream_root.lower() + "/"):
-        return "/" + depot_file[len(stream_root) + 1 :]
-    return depot_file
+    return p4_helper.depot_to_stream_relative(depot_file, stream_root, unescape=True)
 
 
 def fetch_cl_opened_and_shelf(
@@ -1590,8 +1588,9 @@ def cmd_move_files(p4: P4Runner, target_cl: str, new_desc: str, depot_files: lis
     if target_cl == "new":
         created = cmd_create_cl(p4, new_desc or "[Pending CL] Moved files")
         actual_cl = created["cl"]
-    p4.run_batched_json(["reopen", "-c", actual_cl], depot_files)
-    return {"success": True, "cl": actual_cl, "count": len(depot_files), "message": f"已移动 {len(depot_files)} 个文件至 CL {actual_cl}"}
+    p4_args = [p4_helper.to_p4_file_arg(p) for p in depot_files if p4_helper.to_p4_file_arg(p)]
+    p4.run_batched_json(["reopen", "-c", actual_cl], p4_args)
+    return {"success": True, "cl": actual_cl, "count": len(p4_args), "message": f"已移动 {len(p4_args)} 个文件至 CL {actual_cl}"}
 
 
 def cmd_revert_files(
@@ -1616,18 +1615,22 @@ def cmd_revert_files(
     info = p4.get_info()
     stream_root = p4.resolve_stream_root(str(info.get("clientStream") or ""))
     opened, _ = fetch_cl_opened_and_shelf(p4, cl, stream_root)
+    wanted_norm = {p4_helper.to_p4_file_arg(p).lower() for p in depot_files if p}
+    wanted_raw = {p.lower() for p in depot_files if p}
     to_backup = [
         (f["depotFile"], f["clientFile"])
         for f in opened
-        if f["depotFile"] in set(depot_files) and f["action"] not in ("delete", "move/delete")
+        if (f["depotFile"].lower() in wanted_raw or p4_helper.to_p4_file_arg(f["depotFile"]).lower() in wanted_norm)
+        and f["action"] not in ("delete", "move/delete")
     ]
     backup_dir, bcnt = backup_files_to_app_support(to_backup, tag=f"revert_cl{cl}", keep_batches=10) if to_backup else ("", 0)
 
-    p4.run_batched_json(["revert"], depot_files)
-    msg = f"已还原 {len(depot_files)} 个文件"
+    p4_args = [p4_helper.to_p4_file_arg(p) for p in depot_files if p4_helper.to_p4_file_arg(p)]
+    p4.run_batched_json(["revert"], p4_args)
+    msg = f"已还原 {len(p4_args)} 个文件"
     if backup_dir:
         msg += f"（已先备份 {bcnt} 个文件至 AppSupport: {os.path.basename(backup_dir)}）"
-    return {"success": True, "backup_dir": backup_dir, "count": len(depot_files), "message": msg}
+    return {"success": True, "backup_dir": backup_dir, "count": len(p4_args), "message": msg}
 
 
 def cmd_shelve(p4: P4Runner, cl: str, delete: bool = False) -> dict[str, Any]:
@@ -1664,18 +1667,12 @@ def expand_preset_paths(client_root: str, workspace_root: str, include_paths: li
 
 
 def _escape_p4_wildcards(path: str) -> str:
-    """Escape Perforce wildcard characters in literal file paths."""
-    return (
-        (path or "")
-        .replace("%", "%25")
-        .replace("#", "%23")
-        .replace("@", "%40")
-        .replace("*", "%2A")
-    )
+    """Convert a depot or local path into a safe single-escaped P4 file argument."""
+    return p4_helper.to_p4_file_arg(path)
 
 
 def _strip_p4_rev(path: str) -> str:
-    return re.sub(r"#(?:\d+|none|head)$", "", (path or "").strip(), flags=re.IGNORECASE)
+    return p4_helper.strip_p4_rev(path)
 
 
 def _build_opened_map(p4: P4Runner) -> dict[str, dict[str, str]]:
@@ -1685,14 +1682,20 @@ def _build_opened_map(p4: P4Runner) -> dict[str, dict[str, str]]:
         dp = str(r.get("depotFile") or "").strip()
         if not dp:
             continue
+        cf = str(r.get("clientFile") or "").strip()
         entry = {
             "depotFile": dp,
-            "clientFile": str(r.get("clientFile") or "").strip(),
+            "clientFile": cf,
             "action": str(r.get("action") or "opened").strip(),
             "change": str(r.get("change") or "default").strip(),
         }
         opened[dp] = entry
         opened[dp.lower()] = entry
+        unesc_dp = p4_helper.unescape_p4_path(dp)
+        if unesc_dp.lower() != dp.lower():
+            opened[unesc_dp.lower()] = entry
+        if cf and not cf.startswith("//"):
+            opened[os.path.normpath(cf).lower()] = entry
     return opened
 
 
@@ -1755,36 +1758,51 @@ def parse_sync_warning_record(
         else:
             m3 = re.match(r"^Can't clobber writable file\s+(.+)$", msg, re.IGNORECASE)
             if m3:
-                client_file = _strip_p4_rev(m3.group(1).strip())
+                client_file = m3.group(1).strip()
                 detail = "can't clobber writable file"
 
     if not depot_file and not client_file:
         return None
 
-    om = opened_map or {}
-    opened_info = om.get(depot_file) or om.get(depot_file.lower()) or {}
-    is_opened = bool(opened_info) or ("is opened" in detail.lower())
-    opened_action = str(opened_info.get("action") or "")
-    opened_cl = str(opened_info.get("change") or "")
+    # Normalize depot_file to canonical single-escaped P4 depot syntax (never double-escape %40 -> %2540)
+    if depot_file:
+        depot_file = p4_helper.to_p4_file_arg(depot_file, is_depot_escaped=True)
 
-    stream_path = to_stream_relative(depot_file, stream_root) if depot_file else ""
-    if not client_file and stream_path.startswith("/") and client_root:
-        cand = os.path.join(client_root, stream_path.lstrip("/"))
-        if os.path.exists(cand):
+    # Derive missing side with proper escaping direction:
+    #   depot (%40) -> local (@) via unescape
+    #   local (@)   -> depot (%40) via escape once
+    if not depot_file and client_file and client_root and stream_root:
+        depot_file = p4_helper.local_to_depot_path(client_file, client_root, stream_root)
+
+    if not client_file and depot_file and client_root:
+        cand = p4_helper.depot_to_local_path(depot_file, client_root, stream_root)
+        if cand and os.path.exists(cand):
             client_file = cand
+
+    # streamPath is human-readable (unescaped @/#/%/*) for UI display & rule matching
+    stream_path = to_stream_relative(depot_file, stream_root) if depot_file else ""
     if not stream_path and client_file and client_root:
         norm_root = os.path.normpath(client_root)
         norm_cf = os.path.normpath(client_file)
         if norm_cf.startswith(norm_root + os.sep):
-            rel = norm_cf[len(norm_root) :].replace(os.sep, "/")
-            stream_path = rel
-            if stream_root and not depot_file:
-                depot_file = stream_root.rstrip("/") + rel
+            stream_path = norm_cf[len(norm_root) :].replace(os.sep, "/")
+
+    om = opened_map or {}
+    opened_info = (
+        om.get(depot_file)
+        or om.get(depot_file.lower())
+        or (om.get(p4_helper.unescape_p4_path(depot_file).lower()) if depot_file else None)
+        or (om.get(os.path.normpath(client_file).lower()) if client_file else None)
+        or {}
+    )
+    is_opened = bool(opened_info) or ("is opened" in detail.lower())
+    opened_action = str(opened_info.get("action") or "")
+    opened_cl = str(opened_info.get("change") or "")
 
     reason = _friendly_sync_reason(detail, is_opened, opened_action, opened_cl)
     return {
         "depotFile": depot_file,
-        "streamPath": stream_path or depot_file or client_file,
+        "streamPath": stream_path or p4_helper.unescape_p4_path(depot_file) or client_file,
         "clientFile": client_file,
         "rev": rev,
         "reason": reason,
@@ -1851,24 +1869,47 @@ def cmd_reconcile_apply(
     if target_cl == "new":
         actual_cl = cmd_create_cl(p4, new_desc or "[Pending CL] Reconciled changes")["cl"]
 
+    info: Optional[dict[str, Any]] = None
+    client_root = ""
+    stream_root = ""
+
+    def _ensure_roots() -> None:
+        nonlocal info, client_root, stream_root
+        if info is None:
+            info = p4.get_info()
+            client_root = str(info.get("clientRoot") or p4.workspace)
+            stream_root = p4.resolve_stream_root(str(info.get("clientStream") or ""))
+
     by_action: dict[str, list[str]] = {"add": [], "edit": [], "delete": [], "reopen": []}
     for fi in files:
         act = str(fi.get("action", "edit")).lower()
-        target_path = fi.get("clientFile") or fi.get("depotFile") or ""
-        if act == "reopen":
-            target_path = fi.get("depotFile") or fi.get("clientFile") or ""
-        if not target_path:
+        raw_dp = str(fi.get("depotFile") or "").strip()
+        raw_cf = str(fi.get("clientFile") or "").strip()
+        if not raw_dp and not raw_cf:
             continue
-        if act == "reopen":
-            by_action["reopen"].append(target_path)
-        elif act in ("add", "branch"):
-            by_action["add"].append(target_path)
-        elif act == "delete":
-            by_action["delete"].append(target_path)
-        else:
-            by_action["edit"].append(target_path)
 
-    # For add, run `p4 add -f -c <cl>`; for edit/delete/reopen, pass exact paths
+        if act in ("add", "branch"):
+            # `p4 add -f` expects LITERAL unescaped local filesystem paths
+            local_arg = raw_cf
+            if not local_arg and raw_dp:
+                _ensure_roots()
+                local_arg = p4_helper.depot_to_local_path(raw_dp, client_root, stream_root)
+            if local_arg:
+                by_action["add"].append(local_arg)
+        elif act == "reopen":
+            p4_arg = p4_helper.to_p4_file_arg(raw_dp) if raw_dp else p4_helper.escape_p4_path(raw_cf)
+            if p4_arg:
+                by_action["reopen"].append(p4_arg)
+        elif act == "delete":
+            p4_arg = p4_helper.to_p4_file_arg(raw_dp) if raw_dp else p4_helper.escape_p4_path(raw_cf)
+            if p4_arg:
+                by_action["delete"].append(p4_arg)
+        else:
+            p4_arg = p4_helper.to_p4_file_arg(raw_dp) if raw_dp else p4_helper.escape_p4_path(raw_cf)
+            if p4_arg:
+                by_action["edit"].append(p4_arg)
+
+    # For add, run `p4 add -f -c <cl>` with literal paths; for edit/delete/reopen, pass single-escaped P4 paths via `-x`
     count = 0
     if by_action["add"]:
         p4.run_batched_json(["add", "-f", "-c", actual_cl], by_action["add"])
@@ -1880,7 +1921,7 @@ def cmd_reconcile_apply(
         p4.run_batched_json(["delete", "-c", actual_cl], by_action["delete"])
         count += len(by_action["delete"])
     if by_action["reopen"]:
-        p4.run_batched_json(["reopen", "-c", actual_cl], [_escape_p4_wildcards(p) for p in by_action["reopen"]])
+        p4.run_batched_json(["reopen", "-c", actual_cl], by_action["reopen"])
         count += len(by_action["reopen"])
 
     return {"success": True, "cl": actual_cl, "count": count, "message": f"已将 {count} 个变更文件检入 CL {actual_cl}"}
@@ -2012,31 +2053,30 @@ def cmd_sync_force_files(
     seen_req: set[str] = set()
     for raw in files:
         if isinstance(raw, str):
-            dp = _strip_p4_rev(raw)
+            raw_dp = _strip_p4_rev(raw)
             cf = ""
         elif isinstance(raw, dict):
-            dp = _strip_p4_rev(str(raw.get("depotFile") or ""))
+            raw_dp = _strip_p4_rev(str(raw.get("depotFile") or ""))
             cf = str(raw.get("clientFile") or "").strip()
         else:
             continue
-        if not dp and not cf:
+        if not raw_dp and not cf:
             continue
-        if not dp and cf and client_root and stream_root:
-            norm_root = os.path.normpath(client_root)
-            norm_cf = os.path.normpath(cf)
-            if norm_cf.startswith(norm_root + os.sep):
-                rel = norm_cf[len(norm_root) :].replace(os.sep, "/")
-                dp = stream_root.rstrip("/") + rel
-        if not dp:
+        # Canonical single-escaped depot arg (never double-escape %40 -> %2540)
+        if raw_dp:
+            dp_arg = p4_helper.to_p4_file_arg(raw_dp)
+            dp_orig = raw_dp
+        else:
+            dp_arg = p4_helper.local_to_depot_path(cf, client_root, stream_root)
+            dp_orig = dp_arg
+        if not dp_arg:
             continue
-        if dp.lower() in seen_req:
+        if dp_arg.lower() in seen_req:
             continue
-        seen_req.add(dp.lower())
+        seen_req.add(dp_arg.lower())
         if not cf and client_root:
-            rel_sp = to_stream_relative(dp, stream_root)
-            if rel_sp.startswith("/"):
-                cf = os.path.join(client_root, rel_sp.lstrip("/"))
-        normalized.append({"depotFile": dp, "clientFile": cf})
+            cf = p4_helper.depot_to_local_path(dp_arg, client_root, stream_root)
+        normalized.append({"depotFile": dp_orig, "p4Arg": dp_arg, "clientFile": cf})
 
     succeeded: list[str] = []
     failed: list[dict[str, str]] = []
@@ -2044,14 +2084,21 @@ def cmd_sync_force_files(
 
     for item in normalized:
         dp = item["depotFile"]
-        opened_info = opened_map.get(dp) or opened_map.get(dp.lower())
+        dp_arg = item["p4Arg"]
+        cf = item["clientFile"]
+        opened_info = (
+            opened_map.get(dp_arg)
+            or opened_map.get(dp_arg.lower())
+            or opened_map.get(dp.lower())
+            or (opened_map.get(os.path.normpath(cf).lower()) if cf else None)
+        )
         if opened_info:
             cl = str(opened_info.get("change") or "default")
             act = str(opened_info.get("action") or "edit")
             cl_label = "default" if cl == "default" else f"#{cl}"
             reason = f"已在 CL {cl_label} 检出（{act}），Force Get 不会覆盖已检出文件，请先回退或移入 CL 处理"
             failed.append({"depotFile": dp, "reason": reason})
-            emitter.log("WARN", f"跳过已检出文件 {dp}：{reason}")
+            emitter.log("WARN", f"跳过已检出文件 {p4_helper.unescape_p4_path(dp)}：{reason}")
         else:
             to_sync.append(item)
 
@@ -2072,14 +2119,14 @@ def cmd_sync_force_files(
 
     if to_sync:
         emitter.log("INFO", f"正在对 {len(to_sync)} 个未检出冲突文件执行 p4 sync -f…")
-        esc_to_raw: dict[str, str] = {}
-        raw_by_low: dict[str, str] = {}
+        key_to_orig: dict[str, str] = {}
         esc_items: list[str] = []
         for item in to_sync:
             dp = item["depotFile"]
-            esc = _escape_p4_wildcards(dp)
-            esc_to_raw[esc.lower()] = dp
-            raw_by_low[dp.lower()] = dp
+            esc = item["p4Arg"]
+            key_to_orig[esc.lower()] = dp
+            key_to_orig[dp.lower()] = dp
+            key_to_orig[p4_helper.unescape_p4_path(esc).lower()] = dp
             esc_items.append(esc)
 
         succeeded_low: set[str] = set()
@@ -2091,13 +2138,17 @@ def cmd_sync_force_files(
             for r in p4.run_json_stream(["sync", "-f"], arg_file_lines=chunk):
                 dp_rec = _strip_p4_rev(str(r.get("depotFile") or ""))
                 if dp_rec:
-                    orig = raw_by_low.get(dp_rec.lower()) or esc_to_raw.get(dp_rec.lower()) or dp_rec
+                    orig = (
+                        key_to_orig.get(dp_rec.lower())
+                        or key_to_orig.get(p4_helper.unescape_p4_path(dp_rec).lower())
+                        or dp_rec
+                    )
                     if orig.lower() not in succeeded_low:
                         succeeded_low.add(orig.lower())
                         succeeded.append(orig)
                     act = str(r.get("action") or "updated")
                     rev = str(r.get("rev") or "")
-                    emitter.log("OK", f"已强制同步：{orig}#{rev} ({act})")
+                    emitter.log("OK", f"已强制同步：{p4_helper.unescape_p4_path(orig)}#{rev} ({act})")
                 elif r.get("data"):
                     msg_line = str(r["data"]).strip()
                     if not msg_line:
@@ -2107,14 +2158,18 @@ def cmd_sync_force_files(
                     if m_dp:
                         dp_msg = m_dp.group(1).strip()
                         detail_msg = m_dp.group(2).strip()
-                        orig = raw_by_low.get(dp_msg.lower()) or esc_to_raw.get(dp_msg.lower()) or dp_msg
+                        orig = (
+                            key_to_orig.get(dp_msg.lower())
+                            or key_to_orig.get(p4_helper.unescape_p4_path(dp_msg).lower())
+                            or dp_msg
+                        )
                         if "up-to-date" in low_line:
                             if orig.lower() not in succeeded_low:
                                 succeeded_low.add(orig.lower())
                                 succeeded.append(orig)
                         else:
                             failed_low[orig.lower()] = detail_msg
-                            emitter.log("FAIL", f"Force Get 失败 {orig}：{detail_msg}")
+                            emitter.log("FAIL", f"Force Get 失败 {p4_helper.unescape_p4_path(orig)}：{detail_msg}")
                     else:
                         unmatched_errors.append(msg_line)
                         emitter.log("FAIL", msg_line)
@@ -2238,7 +2293,7 @@ def cmd_submit(
             return fail_out("default CL 不能直接测试，请先将文件移动到编号 CL 或新建 CL。")
         created = cmd_create_cl(p4, clean_desc)
         work_cl = created["cl"]
-        p4.run_batched_json(["reopen", "-c", work_cl], [f["depotFile"] for f in opened])
+        p4.run_batched_json(["reopen", "-c", work_cl], [p4_helper.to_p4_file_arg(f["depotFile"]) for f in opened])
         emitter.log("INFO", f"已从 default 移动 {len(opened)} 个文件至新建 CL {work_cl}")
         opened, _ = fetch_cl_opened_and_shelf(p4, work_cl, stream_root)
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 from typing import Optional
@@ -186,6 +187,117 @@ def global_p4_flags(port: str = "", user: str = "", client: str = "") -> list[st
     if client:
         flags.extend(["-c", client])
     return flags
+
+
+# ---------------------------------------------------------------------------
+# Perforce special-character path codec (%, @, #, *)
+#
+# Perforce conventions:
+#   - Depot paths returned by `p4` (`depotFile`, warning messages) are ALREADY
+#     wildcard-escaped (%40, %23, %25, %2A). Re-escaping them causes double
+#     escaping (%40 -> %2540) and `no such file(s).` errors!
+#   - Local filesystem paths (`clientFile`, `path` from `where`, local clobber
+#     paths) are LITERAL unescaped paths (@, #, %, *). Passing them unescaped
+#     to `p4 edit/delete/sync/fstat/revert` breaks revision/wildcard parsing.
+#   - Exception: `p4 add -f` expects LITERAL unescaped local paths.
+# ---------------------------------------------------------------------------
+
+_P4_REV_SUFFIX_RE = re.compile(r"#(?:\d+|none|head)$", re.IGNORECASE)
+_P4_UNESCAPE_RE = re.compile(r"%(25|40|23|2[aA])")
+_P4_UNESCAPE_MAP = {
+    "25": "%",
+    "40": "@",
+    "23": "#",
+    "2a": "*",
+    "2A": "*",
+}
+_P4_ESCAPE_MAP = {
+    "%": "%25",
+    "@": "%40",
+    "#": "%23",
+    "*": "%2A",
+}
+# Matches an existing valid P4 escape token OR a single raw special char to escape.
+_P4_DEPOT_SAFE_RE = re.compile(r"%(?:25|40|23|2[aA])|([%@#\*])")
+
+
+def strip_p4_rev(path: str) -> str:
+    """Strip trailing Perforce revision suffix (#123, #head, #none)."""
+    return _P4_REV_SUFFIX_RE.sub("", (path or "").strip())
+
+
+def escape_p4_path(raw_path: str) -> str:
+    """Escape a LITERAL (unescaped) local or display path into Perforce wildcard syntax once."""
+    return (
+        (raw_path or "")
+        .replace("%", "%25")
+        .replace("#", "%23")
+        .replace("@", "%40")
+        .replace("*", "%2A")
+    )
+
+
+def unescape_p4_path(p4_path: str) -> str:
+    """Single-pass lossless unescape from Perforce depot syntax (%40/%23/%2A/%25) to literal path."""
+    if not p4_path or "%" not in p4_path:
+        return p4_path or ""
+    return _P4_UNESCAPE_RE.sub(lambda m: _P4_UNESCAPE_MAP[m.group(1)], p4_path)
+
+
+def to_p4_file_arg(path: str, *, is_depot_escaped: Optional[bool] = None) -> str:
+    """
+    Convert a depot or local path into a safe single-escaped Perforce file argument.
+
+    - Strips trailing revision specifier (#rev/#head/#none).
+    - If `is_depot_escaped=False`, always escapes literal wildcards once.
+    - If `is_depot_escaped=True` or auto-detected (`//...`), preserves existing valid
+      P4 escape sequences (%25/%40/%23/%2A) without double-escaping while still
+      escaping any stray raw @, #, *, or bare %.
+    """
+    cleaned = strip_p4_rev(path)
+    if not cleaned:
+        return ""
+    treat_as_depot = is_depot_escaped if is_depot_escaped is not None else cleaned.startswith("//")
+    if not treat_as_depot:
+        return escape_p4_path(cleaned)
+    return _P4_DEPOT_SAFE_RE.sub(
+        lambda m: _P4_ESCAPE_MAP[m.group(1)] if m.group(1) else m.group(0),
+        cleaned,
+    )
+
+
+def depot_to_stream_relative(depot_file: str, stream_root: str, *, unescape: bool = True) -> str:
+    """Convert a P4 depot path to stream-relative display/rule path (`/client/...`)."""
+    dp = strip_p4_rev(depot_file)
+    if stream_root and dp.lower().startswith(stream_root.rstrip("/").lower() + "/"):
+        rel = "/" + dp[len(stream_root.rstrip("/")) + 1 :]
+    else:
+        rel = dp
+    return unescape_p4_path(rel) if unescape else rel
+
+
+def depot_to_local_path(depot_file: str, client_root: str, stream_root: str) -> str:
+    """Map a P4-escaped depot path to a literal unescaped local filesystem path."""
+    if not depot_file or not client_root:
+        return ""
+    rel = depot_to_stream_relative(depot_file, stream_root, unescape=True)
+    if rel.startswith("/") and not rel.startswith("//"):
+        return os.path.join(client_root, rel.lstrip("/"))
+    return ""
+
+
+def local_to_depot_path(client_file: str, client_root: str, stream_root: str) -> str:
+    """Map a literal unescaped local filesystem path to a canonical P4-escaped depot path."""
+    if not client_file or not client_root or not stream_root:
+        return ""
+    norm_root = os.path.normpath(client_root)
+    norm_cf = os.path.normpath(client_file)
+    if norm_cf == norm_root:
+        return stream_root.rstrip("/")
+    if norm_cf.startswith(norm_root + os.sep):
+        rel = norm_cf[len(norm_root) :].replace(os.sep, "/")
+        return stream_root.rstrip("/") + escape_p4_path(rel)
+    return ""
 
 
 def is_p4_auth_error(text: str) -> bool:
