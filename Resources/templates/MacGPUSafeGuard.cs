@@ -220,13 +220,22 @@ namespace Performance.MacGPU
             UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
             RenderPipelineManager.activeRenderPipelineCreated += ResetCloudState;
             MacQualityProfile.OnProfileApplied += OnProfileAppliedRefreshReport;
+            MacQualityProfile.OnUserRenderScaleChanged += OnUserRenderScaleChangedResetAdaptive;
             ApplyAll("Awake");
             HookCameraRendering();
+        }
+
+        private void OnUserRenderScaleChangedResetAdaptive()
+        {
+            _adaptiveSteps = 0;
+            _consecutiveSlowFrames = 0;
+            _consecutiveFastFrames = 0;
         }
 
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
             MacQualityProfile.NotifySceneChanged();
+            ResetCloudTuneHysteresis();
         }
 
         private void OnProfileAppliedRefreshReport()
@@ -248,6 +257,7 @@ namespace Performance.MacGPU
             UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
             RenderPipelineManager.activeRenderPipelineCreated -= ResetCloudState;
             MacQualityProfile.OnProfileApplied -= OnProfileAppliedRefreshReport;
+            MacQualityProfile.OnUserRenderScaleChanged -= OnUserRenderScaleChangedResetAdaptive;
             UnhookCameraRendering();
             RemoveLogFilter();
         }
@@ -388,14 +398,35 @@ namespace Performance.MacGPU
             TuneCloudPrecompute();
         }
 
-        // ── 云预计算自适应（按帧时预算，而不是按死块数）──────────────────────
-        // 项目把 loadPerFrame 写死成 15/30/60，但实际帧时取决于「每块体素量 × 云实例数 × 地图云密度」：
-        // 轻地图 60 块/帧也就十几毫秒，重地图 15 块/帧就能顶到几百毫秒。写死的值必然对某类地图不成立。
-        // 这里做反馈：超预算就减半，持续富余就 +1，下限 1 块/帧。
-        // 只改 loadPerFrame —— PrecomputeWorldVDBChunkTask.Setup() 每帧都会从 settings 重新拷贝，
-        // 因此下一帧生效且不会触发 pool 重建（改 qualityLevel 才会重建）。
+        // ── 云预计算自适应（带迟滞状态机，根治 2↔1 乒乓震荡）──────────────────
+        // 项目把 loadPerFrame 写死成 15/30/60，但实际帧时取决于「每块体素量 × 云实例数 × 地图云密度」。
+        // v2.19.3 改为迟滞状态机：
+        //   1. 单帧 >250ms 视为加载/切图/Shader 尖峰，独立计数过滤；仅连续 >=3 窗异常才触发保护降档；
+        //   2. 普通超预算（>1.5×预算）连续命中 2 个 0.5s 窗才降档，降档后进入 10s 冷却期；
+        //   3. 冷却期满且连续 8 个 0.5s 窗稳定低负载（<0.6×预算）才 +1 升档。
+        // 只改 loadPerFrame —— PrecomputeWorldVDBChunkTask.Setup() 每帧从 settings 拷贝，不触发 pool 重建。
+        private const float C_CLOUD_HITCH_FILTER_MS = 250f;
+        private const int C_CLOUD_SLOW_WINDOWS_TO_STEP_DOWN = 2;
+        private const int C_CLOUD_HITCH_WINDOWS_TO_STEP_DOWN = 3;
+        private const int C_CLOUD_STABLE_WINDOWS_TO_STEP_UP = 8;
+        private const float C_CLOUD_STEP_UP_COOLDOWN_SEC = 10f;
+
         private int _cloudLoad;
         private float _nextCloudTune;
+        private int _cloudSlowWindows;
+        private int _cloudStableWindows;
+        private int _cloudHitchWindows;
+        private int _cloudFilteredHitchCount;
+        private float _cloudStepUpAllowedAfter;
+
+        private void ResetCloudTuneHysteresis()
+        {
+            _cloudSlowWindows = 0;
+            _cloudStableWindows = 0;
+            _cloudHitchWindows = 0;
+            _cloudFilteredHitchCount = 0;
+            _cloudStepUpAllowedAfter = 0f;
+        }
 
         private void TuneCloudPrecompute()
         {
@@ -412,15 +443,70 @@ namespace Performance.MacGPU
 
             float frameMs = Time.unscaledDeltaTime * 1000f;
             int next = _cloudLoad;
-            if (frameMs > budget * 1.5f) next = Mathf.Max(1, _cloudLoad / 2);
-            else if (frameMs < budget * 0.6f) next = Mathf.Min(cap, _cloudLoad + 1);
+            string reason = null;
+
+            if (frameMs > C_CLOUD_HITCH_FILTER_MS)
+            {
+                _cloudFilteredHitchCount++;
+                _cloudHitchWindows++;
+                _cloudStableWindows = 0;
+                if (_cloudHitchWindows >= C_CLOUD_HITCH_WINDOWS_TO_STEP_DOWN)
+                {
+                    next = Mathf.Max(1, _cloudLoad / 2);
+                    _cloudHitchWindows = 0;
+                    _cloudSlowWindows = 0;
+                    _cloudStepUpAllowedAfter = now + C_CLOUD_STEP_UP_COOLDOWN_SEC;
+                    reason = $"连续 {C_CLOUD_HITCH_WINDOWS_TO_STEP_DOWN} 窗长帧异常（当前 {frameMs:F0}ms，累计过滤长帧 {_cloudFilteredHitchCount}）";
+                }
+            }
+            else
+            {
+                _cloudHitchWindows = 0;
+                if (frameMs > budget * 1.5f)
+                {
+                    _cloudSlowWindows++;
+                    _cloudStableWindows = 0;
+                    if (_cloudSlowWindows >= C_CLOUD_SLOW_WINDOWS_TO_STEP_DOWN)
+                    {
+                        next = Mathf.Max(1, _cloudLoad / 2);
+                        _cloudSlowWindows = 0;
+                        _cloudStepUpAllowedAfter = now + C_CLOUD_STEP_UP_COOLDOWN_SEC;
+                        reason = $"连续 {C_CLOUD_SLOW_WINDOWS_TO_STEP_DOWN} 窗超预算（当前 {frameMs:F0}ms，预算 {budget:F0}ms）";
+                    }
+                }
+                else if (frameMs < budget * 0.6f)
+                {
+                    _cloudSlowWindows = 0;
+                    if (now >= _cloudStepUpAllowedAfter)
+                    {
+                        _cloudStableWindows++;
+                        if (_cloudStableWindows >= C_CLOUD_STABLE_WINDOWS_TO_STEP_UP)
+                        {
+                            next = Mathf.Min(cap, _cloudLoad + 1);
+                            _cloudStableWindows = 0;
+                            reason = $"冷却后连续 {C_CLOUD_STABLE_WINDOWS_TO_STEP_UP} 窗稳定（当前 {frameMs:F0}ms，预算 {budget:F0}ms）";
+                        }
+                    }
+                    else
+                    {
+                        _cloudStableWindows = 0;
+                    }
+                }
+                else
+                {
+                    // 迟滞死区 [0.6×预算, 1.5×预算]：保持现档位不动
+                    _cloudSlowWindows = 0;
+                    _cloudStableWindows = 0;
+                }
+            }
+
             if (next == _cloudLoad) return;
 
             var pre = GetCloudPrecomputeSettings();
             if (pre != null && pre.loadPerFrame != next)
             {
                 pre.loadPerFrame = next;
-                Log($"云预计算自适应：每帧块数 {_cloudLoad}→{next}（当前帧 {frameMs:F0}ms，预算 {budget:F0}ms）");
+                Log($"云预计算自适应：每帧块数 {_cloudLoad}→{next}（{reason}）");
             }
             _cloudLoad = next;
         }
@@ -450,6 +536,7 @@ namespace Performance.MacGPU
                 ApplyRuntimeEditorFluency();
                 ApplyMagicaTuning();
                 _cloudLoad = Mathf.Clamp(config.cloudInitialLoadPerFrame, 1, Mathf.Max(1, config.cloudLoadPerFrameMax));
+                ResetCloudTuneHysteresis();
                 if (config.disableVolumetricClouds)
                     ApplyCloudDisable();
                 else
@@ -737,6 +824,7 @@ namespace Performance.MacGPU
 
             asset.renderScale = next;
             _adaptiveSteps++;
+            MacQualityProfile.SyncAdaptiveRenderScale(next, _adaptiveSteps * config.adaptiveRenderScaleStep);
             Log($"自适应降档：连续慢帧（均帧 {_averageFrameTimeMs:F1}ms）-> RenderScale {current:F2} -> {next:F2}（第 {_adaptiveSteps}/{config.maxAdaptiveSteps} 档）");
         }
 
@@ -754,20 +842,20 @@ namespace Performance.MacGPU
             if (asset == null)
                 return;
 
-            float ceiling = MacQualityProfile.EffectiveBaseRenderScale > 0.1f
-                ? MacQualityProfile.EffectiveBaseRenderScale
-                : config.renderScale;
+            float ceiling = MacQualityProfile.ComputeTargetCeiling(config);
             float current = asset.renderScale;
             float next = Mathf.Min(current + config.adaptiveRenderScaleStep, ceiling);
             next = Mathf.Floor(next * 100f) / 100f;
             if (next <= current + 0.005f)
             {
                 _adaptiveSteps = 0;
+                MacQualityProfile.SyncAdaptiveRenderScale(current, 0f);
                 return;
             }
 
             asset.renderScale = next;
             _adaptiveSteps = Mathf.Max(0, _adaptiveSteps - 1);
+            MacQualityProfile.SyncAdaptiveRenderScale(next, _adaptiveSteps * config.adaptiveRenderScaleStep);
             Log($"自适应回升：持续流畅（均帧 {_averageFrameTimeMs:F1}ms）-> RenderScale {current:F2} -> {next:F2}（剩余降档 {_adaptiveSteps}/{config.maxAdaptiveSteps}）");
         }
 
@@ -1065,6 +1153,7 @@ namespace Performance.MacGPU
             s_cloudRayMarching = null;
             s_cloudDisabledLogged = false;
             s_cloudCapLogged = false;
+            s_instance?.ResetCloudTuneHysteresis();
         }
 
         private static void EnsureCloudFeatures()

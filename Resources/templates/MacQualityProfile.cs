@@ -53,6 +53,14 @@ namespace Performance.MacGPU
         private static float s_nextRecheckAfterController;
         private static bool s_didDelayedRecheck;
         private static float s_effectiveBaseRenderScale = 0.85f;
+        private static float s_pixelCapScale = 0.85f;
+        private static float s_userTargetRenderScale = -1f;
+        private static bool s_userTargetCapturedFromController;
+        private static float s_adaptiveRenderScaleOffset;
+        private static float s_lastHelperAppliedScale = -1f;
+        private static bool s_savedRenderScaleAutoValid;
+        private static float s_savedRenderScaleAuto;
+        private static bool s_loggedFloorConflict;
         private static bool s_pipelineHooked;
 
         // CPU 渲染优化项快照（退出 Play / 应用退出时精确还原，不写盘）
@@ -69,7 +77,9 @@ namespace Performance.MacGPU
         public static IReadOnlyList<string> Report => s_report;
         public static IReadOnlyList<string> Dropped => s_dropped;
         public static float EffectiveBaseRenderScale => s_effectiveBaseRenderScale;
+        public static float UserTargetRenderScale => s_userTargetRenderScale > 0.1f ? s_userTargetRenderScale : s_effectiveBaseRenderScale;
         public static event Action OnProfileApplied;
+        public static event Action OnUserRenderScaleChanged;
 
         // ── 入口 ─────────────────────────────────────────────────────────────
 
@@ -106,6 +116,7 @@ namespace Performance.MacGPU
             s_appliedControllerUrpId = 0;
             s_droppedUrpAssetId = 0;
             s_didDelayedRecheck = false;
+            s_userTargetCapturedFromController = false;
         }
 
         /// <summary>切图或进入大世界时调用，允许在游戏画质逻辑刷完后再补做一次封顶核验。</summary>
@@ -144,6 +155,7 @@ namespace Performance.MacGPU
             EnsureInitialProfileApplied(cfg);
             EnsureControllerClamped(cfg, now);
             ApplyBigWorldCpuBudget(cfg);
+            DetectManualRenderScaleChange(cfg);
             if (now >= s_nextResolutionCheck)
             {
                 s_nextResolutionCheck = now + 2f;
@@ -154,7 +166,7 @@ namespace Performance.MacGPU
         }
 
         /// <summary>
-        /// 按当前渲染目标像素数与 targetMaxRenderPixels 计算 Mac 有效渲染比例上限。
+        /// 按当前渲染目标像素数与 targetMaxRenderPixels 计算 Mac 像素预算渲染比例上限。
         /// 在 Retina 2×（例如 2880×1620 / 3456×2234）下自动将渲染像素压回 1080p 预算内，走 FSR 上采样。
         /// </summary>
         public static float ComputeEffectiveRenderScale(MacGPUConfig cfg)
@@ -162,7 +174,13 @@ namespace Performance.MacGPU
             if (cfg == null)
                 return 0.85f;
             float baseScale = Mathf.Clamp(cfg.renderScale, 0.5f, 1f);
-            float floor = Mathf.Clamp(cfg.renderScaleFloor, 0.4f, baseScale);
+            float rawFloor = Mathf.Clamp(cfg.renderScaleFloor, 0.4f, 1f);
+            float floor = Mathf.Min(rawFloor, baseScale);
+            if (rawFloor > baseScale + 0.001f && !s_loggedFloorConflict)
+            {
+                s_loggedFloorConflict = true;
+                Log($"RenderScale 配置冲突：renderScale 上限 ({baseScale:F2}) 低于 renderScaleFloor ({rawFloor:F2})，已按上限 {floor:F2} 对齐。");
+            }
             if (cfg.targetMaxRenderPixels <= 0)
                 return baseScale;
 
@@ -170,10 +188,54 @@ namespace Performance.MacGPU
             if (pixels <= cfg.targetMaxRenderPixels)
                 return baseScale;
 
-            float budgetScale = Mathf.Sqrt((float)cfg.targetMaxRenderPixels / pixels);
+            float rawBudgetScale = Mathf.Sqrt((float)cfg.targetMaxRenderPixels / pixels);
             // 保留两位小数避免浮点抖动导致频繁重建 RT
-            budgetScale = Mathf.Floor(budgetScale * 100f) / 100f;
-            return Mathf.Clamp(Mathf.Min(baseScale, budgetScale), floor, 1f);
+            float budgetScale = Mathf.Floor(rawBudgetScale * 100f) / 100f;
+            float capped = Mathf.Min(baseScale, budgetScale);
+            if (capped < floor - 0.001f && !s_loggedFloorConflict)
+            {
+                s_loggedFloorConflict = true;
+                Log($"RenderScale 软上限与下限冲突：屏幕 {Screen.width}×{Screen.height} 按像素预算 {cfg.targetMaxRenderPixels} 需压至 {capped:F2}，低于 renderScaleFloor ({floor:F2})，已钳位在下限 {floor:F2}。");
+            }
+            return Mathf.Clamp(capped, floor, 1f);
+        }
+
+        /// <summary>当前有效目标缩放上限（永不超过用户自身目标，也不超过像素预算上限）。</summary>
+        public static float ComputeTargetCeiling(MacGPUConfig cfg)
+        {
+            float cap = s_pixelCapScale > 0.1f ? s_pixelCapScale : ComputeEffectiveRenderScale(cfg);
+            if (s_userTargetRenderScale > 0.1f)
+                return Mathf.Min(s_userTargetRenderScale, cap);
+            return cap;
+        }
+
+        /// <summary>由 MacGPUSafeGuard 在慢帧自适应降档/回升时同步当前降幅与已写入值。</summary>
+        public static void SyncAdaptiveRenderScale(float appliedScale, float adaptiveOffset)
+        {
+            s_lastHelperAppliedScale = appliedScale;
+            s_adaptiveRenderScaleOffset = Mathf.Max(0f, adaptiveOffset);
+        }
+
+        private static void DetectManualRenderScaleChange(MacGPUConfig cfg)
+        {
+            var asset = UniversalRenderPipeline.asset;
+            if (asset == null || s_lastHelperAppliedScale < 0.1f)
+                return;
+
+            float cur = asset.renderScale;
+            if (Mathf.Abs(cur - s_lastHelperAppliedScale) <= 0.015f)
+                return;
+
+            float prevTarget = s_userTargetRenderScale;
+            s_userTargetRenderScale = Mathf.Clamp(cur, 0.4f, 1f);
+            s_lastHelperAppliedScale = cur;
+            bool hadAdaptive = s_adaptiveRenderScaleOffset > 0.001f;
+            s_adaptiveRenderScaleOffset = 0f;
+            if (hadAdaptive)
+                OnUserRenderScaleChanged?.Invoke();
+
+            if (cfg != null && cfg.verboseLog)
+                Log($"检测到运行中手动调整 RenderScale：{prevTarget:F2} -> {s_userTargetRenderScale:F2}（已更新用户目标并重置自适应降档）");
         }
 
         private static void CheckResolutionChange(MacGPUConfig cfg)
@@ -191,22 +253,77 @@ namespace Performance.MacGPU
                 return;
 
             s_lastScreenPixels = pixels;
-            float next = ComputeEffectiveRenderScale(cfg);
-            s_effectiveBaseRenderScale = next;
+            float nextPixelCap = ComputeEffectiveRenderScale(cfg);
+            s_pixelCapScale = nextPixelCap;
+            s_effectiveBaseRenderScale = nextPixelCap;
+
             var asset = UniversalRenderPipeline.asset;
-            if (asset != null && asset.renderScale > next + 0.02f)
+            if (asset == null)
+                return;
+
+            if (s_userTargetRenderScale < 0.1f)
+                s_userTargetRenderScale = Mathf.Clamp(asset.renderScale, 0.4f, 1f);
+
+            float floor = Mathf.Clamp(cfg.renderScaleFloor, 0.4f, Mathf.Clamp(cfg.renderScale, 0.5f, 1f));
+            float ceiling = Mathf.Min(s_userTargetRenderScale, nextPixelCap);
+            float desired = s_adaptiveRenderScaleOffset > 0.001f
+                ? Mathf.Max(floor, ceiling - s_adaptiveRenderScaleOffset)
+                : ceiling;
+            desired = Mathf.Floor(desired * 100f) / 100f;
+            // 不越权抬高用户目标（如用户/资产为 0.75，像素上限恢复至 0.85 时仅回收到 0.75）
+            desired = Mathf.Min(desired, s_userTargetRenderScale);
+
+            if (Mathf.Abs(asset.renderScale - desired) > 0.015f)
             {
                 float old = asset.renderScale;
-                asset.renderScale = next;
-                EnsureFsrUpscalingIfScaled(asset, GraphicsSettingsController.Ins, next);
+                asset.renderScale = desired;
+                s_lastHelperAppliedScale = desired;
+                EnsureFsrUpscalingIfScaled(asset, GraphicsSettingsController.Ins, desired);
                 if (cfg.verboseLog)
-                    Log($"分辨率变化（{Screen.width}×{Screen.height}）：RenderScale {old:F2} -> {next:F2}");
+                {
+                    string dir = desired > old ? "回收像素封顶降幅" : "像素预算封顶";
+                    Log($"分辨率变化（{Screen.width}×{Screen.height}，{dir}）：RenderScale {old:F2} -> {desired:F2}（用户目标 {s_userTargetRenderScale:F2} / 像素上限 {nextPixelCap:F2} / 自适应扣减 {s_adaptiveRenderScaleOffset:F2}）");
+                }
             }
         }
 
         private static bool HasSavedF2Prefs()
         {
             return !string.IsNullOrEmpty(PlayerPrefs.GetString(GraphicsSettingsController.CustomGraphicsSettingsKey, string.Empty));
+        }
+
+        private static void ApplyFeatureDrops(MacGPUConfig cfg)
+        {
+            if (cfg == null)
+                return;
+
+            // 第三梯队（高危 Metal Compute，默认保守关闭，支持独立开关专项验证）
+            if (cfg.disableGpuParticlesOnMac)
+                DropFeature("GPU Particle", cfg);
+            if (cfg.disableParticleCloudOnMac)
+                DropFeature("ParticleCloud", cfg);
+
+            // 第二梯队（高带宽/高算力，disableSsgiFeatureOnMac 与 maxGIQuality 独立判别）
+            if (cfg.disableSsgiFeatureOnMac || cfg.maxGIQuality <= 0)
+                DropFeature("ScreenSpaceGlobalIllumination", cfg);
+            if (cfg.disableRedundantAoOnMac)
+                DropFeature("HorizonBasedAmbientOcclusion", cfg);
+            if (cfg.disablePlanarReflectionOnMac)
+                DropFeature("SsprRendererFeature", cfg);
+
+            // 第一梯队（修饰 Pass，兼容旧聚合开关 disableHeavySecondaryPassesOnMac 且支持单项放开对比）
+            if (cfg.disableHeavySecondaryPassesOnMac)
+            {
+                if (cfg.disableWindSimulationOnMac)
+                    DropFeature("WindSimulationRendererFeature", cfg);
+                if (cfg.disableSceneInteractionOnMac)
+                    DropFeature("SceneInteractionRendererFeature", cfg);
+                if (cfg.disableProjectedCloudShadowsOnMac)
+                {
+                    DropFeature("CloudShadowRendererFeature", cfg);
+                    DropFeature("ProjectedCloudShadowsRendererFeature", cfg);
+                }
+            }
         }
 
         private static void EnsureDroppedForCurrentAsset(MacGPUConfig cfg)
@@ -218,21 +335,7 @@ namespace Performance.MacGPU
             if (id == s_droppedUrpAssetId)
                 return;
             s_droppedUrpAssetId = id;
-            DropFeature("GPU Particle", cfg);
-            DropFeature("ParticleCloud", cfg);
-            if (cfg.maxGIQuality <= 0)
-                DropFeature("ScreenSpaceGlobalIllumination", cfg);
-            if (cfg.disableRedundantAoOnMac)
-                DropFeature("HorizonBasedAmbientOcclusion", cfg);
-            if (cfg.disablePlanarReflectionOnMac)
-                DropFeature("SsprRendererFeature", cfg);
-            if (cfg.disableHeavySecondaryPassesOnMac)
-            {
-                DropFeature("WindSimulationRendererFeature", cfg);
-                DropFeature("SceneInteractionRendererFeature", cfg);
-                DropFeature("CloudShadowRendererFeature", cfg);
-                DropFeature("ProjectedCloudShadowsRendererFeature", cfg);
-            }
+            ApplyFeatureDrops(cfg);
         }
 
         private static void EnsureInitialProfileApplied(MacGPUConfig cfg)
@@ -246,7 +349,10 @@ namespace Performance.MacGPU
                 return;
             s_appliedUrpAssetId = id;
             s_lastScreenPixels = Mathf.Max(1, Screen.width) * Mathf.Max(1, Screen.height);
-            s_effectiveBaseRenderScale = ComputeEffectiveRenderScale(cfg);
+            s_pixelCapScale = ComputeEffectiveRenderScale(cfg);
+            s_effectiveBaseRenderScale = s_pixelCapScale;
+            if (s_userTargetRenderScale < 0.1f)
+                s_userTargetRenderScale = Mathf.Clamp(asset.renderScale, 0.4f, 1f);
 
             if (HasSavedF2Prefs() && !cfg.enforceMacCeilingsOverSavedPrefs)
             {
@@ -338,10 +444,25 @@ namespace Performance.MacGPU
 
             try
             {
-                float targetScale = s_effectiveBaseRenderScale;
+                if (!s_savedRenderScaleAutoValid)
+                {
+                    s_savedRenderScaleAuto = ctrl.GetValue(QualityId.RenderScaleAuto);
+                    s_savedRenderScaleAutoValid = true;
+                }
+                float ctrlScale = ctrl.GetValue(QualityId.RenderScale);
+                if (ctrlScale >= 0.4f && ctrlScale <= 1.0f
+                    && (!s_userTargetCapturedFromController
+                        || (s_lastHelperAppliedScale >= 0.1f && Mathf.Abs(ctrlScale - s_lastHelperAppliedScale) > 0.015f)))
+                {
+                    s_userTargetRenderScale = ctrlScale;
+                }
+                s_userTargetCapturedFromController = true;
+
+                float targetScale = ComputeTargetCeiling(cfg);
                 ctrl.SetValue(QualityId.RenderScaleAuto, 0f, out _);
                 ClampControllerQuality(ctrl, QualityId.RenderScale, targetScale);
-                ClampControllerQuality(ctrl, QualityId.Gi, Mathf.Clamp(cfg.maxGIQuality, 0, 3));
+                int giCap = cfg.disableSsgiFeatureOnMac ? 0 : Mathf.Clamp(cfg.maxGIQuality, 0, 3);
+                ClampControllerQuality(ctrl, QualityId.Gi, giCap);
                 int refl = Mathf.Clamp(cfg.maxReflectionQuality, 0, 3);
                 ClampControllerQuality(ctrl, QualityId.Ssr, refl);
                 ClampControllerQuality(ctrl, QualityId.Sspr, cfg.disablePlanarReflectionOnMac ? 0 : refl);
@@ -382,9 +503,25 @@ namespace Performance.MacGPU
 
             try
             {
+                if (!s_savedRenderScaleAutoValid)
+                {
+                    s_savedRenderScaleAuto = ctrl.GetValue(QualityId.RenderScaleAuto);
+                    s_savedRenderScaleAutoValid = true;
+                }
+                float ctrlScale = ctrl.GetValue(QualityId.RenderScale);
+                if (ctrlScale >= 0.4f && ctrlScale <= 1.0f
+                    && (!s_userTargetCapturedFromController
+                        || (s_lastHelperAppliedScale >= 0.1f && Mathf.Abs(ctrlScale - s_lastHelperAppliedScale) > 0.015f)))
+                {
+                    s_userTargetRenderScale = ctrlScale;
+                }
+                s_userTargetCapturedFromController = true;
+
+                float targetScale = ComputeTargetCeiling(cfg);
                 ctrl.SetValue(QualityId.RenderScaleAuto, 0f, out _);
-                ctrl.SetValue(QualityId.RenderScale, s_effectiveBaseRenderScale, out _);
-                ctrl.SetValue(QualityId.Gi, Mathf.Clamp(cfg.maxGIQuality, 0, 3), out _);
+                ClampControllerQuality(ctrl, QualityId.RenderScale, targetScale);
+                int giCap = cfg.disableSsgiFeatureOnMac ? 0 : Mathf.Clamp(cfg.maxGIQuality, 0, 3);
+                ctrl.SetValue(QualityId.Gi, giCap, out _);
                 int refl = Mathf.Clamp(cfg.maxReflectionQuality, 0, 3);
                 ctrl.SetValue(QualityId.Ssr, refl, out _);
                 ctrl.SetValue(QualityId.Sspr, cfg.disablePlanarReflectionOnMac ? 0 : refl, out _);
@@ -483,6 +620,16 @@ namespace Performance.MacGPU
                 try { c.Apply(c.Original); } catch { }
             }
             RestoreCpuBudgets();
+            if (s_savedRenderScaleAutoValid)
+            {
+                s_savedRenderScaleAutoValid = false;
+                try
+                {
+                    var ctrl = GraphicsSettingsController.Ins;
+                    ctrl?.SetValue(QualityId.RenderScaleAuto, s_savedRenderScaleAuto, out _);
+                }
+                catch { }
+            }
             s_ceilings.Clear();
             s_camerasDone.Clear();
             s_report.Clear();
@@ -497,6 +644,12 @@ namespace Performance.MacGPU
             s_nextRecheckAfterController = 0f;
             s_didDelayedRecheck = false;
             s_effectiveBaseRenderScale = 0.85f;
+            s_pixelCapScale = 0.85f;
+            s_userTargetRenderScale = -1f;
+            s_userTargetCapturedFromController = false;
+            s_adaptiveRenderScaleOffset = 0f;
+            s_lastHelperAppliedScale = -1f;
+            s_loggedFloorConflict = false;
         }
 
         private static void RestoreCpuBudgets()
@@ -555,22 +708,8 @@ namespace Performance.MacGPU
             AddCeiling("ContactShadows", cfg.maxShadowQuality, typeof(ContactShadowsRenderFeature));
             AddCeiling("WorldWindField", cfg.maxWorldWindQuality, typeof(WorldWindFieldRendererFeature));
 
-            // 红线允许放弃的部分：粒子类 compute feature + 重复/高开销修饰 Pass
-            DropFeature("GPU Particle", cfg);
-            DropFeature("ParticleCloud", cfg);
-            if (cfg.maxGIQuality <= 0)
-                DropFeature("ScreenSpaceGlobalIllumination", cfg);
-            if (cfg.disableRedundantAoOnMac)
-                DropFeature("HorizonBasedAmbientOcclusion", cfg);
-            if (cfg.disablePlanarReflectionOnMac)
-                DropFeature("SsprRendererFeature", cfg);
-            if (cfg.disableHeavySecondaryPassesOnMac)
-            {
-                DropFeature("WindSimulationRendererFeature", cfg);
-                DropFeature("SceneInteractionRendererFeature", cfg);
-                DropFeature("CloudShadowRendererFeature", cfg);
-                DropFeature("ProjectedCloudShadowsRendererFeature", cfg);
-            }
+            // 细粒度特性禁用（按三梯队保守开关，统一走 ApplyFeatureDrops 避免双份漂移）
+            ApplyFeatureDrops(cfg);
 
             s_initialized = true;
         }
@@ -697,25 +836,22 @@ namespace Performance.MacGPU
 
             try
             {
-                float scale = s_effectiveBaseRenderScale > 0.1f
-                    ? s_effectiveBaseRenderScale
-                    : ComputeEffectiveRenderScale(cfg);
-                if (asset.renderScale > scale + 0.001f || !HasSavedF2Prefs())
+                if (s_userTargetRenderScale < 0.1f)
+                    s_userTargetRenderScale = Mathf.Clamp(asset.renderScale, 0.4f, 1f);
+
+                float ceiling = ComputeTargetCeiling(cfg);
+                // 只压高不抬低：绝不越权把用户/urp.asset 的 0.75 抬高；同时记录 lastHelperAppliedScale 供缩放回收与手动 F2 识别
+                if (asset.renderScale > ceiling + 0.001f)
                 {
-                    float target = Mathf.Min(asset.renderScale, scale);
-                    if (!HasSavedF2Prefs())
-                        target = scale;
-                    if (!Mathf.Approximately(asset.renderScale, target))
-                    {
-                        float old = asset.renderScale;
-                        asset.renderScale = target;
-                        if (cfg.verboseLog)
-                            Log($"RenderScale {old:F2} -> {target:F2}（屏幕 {Screen.width}×{Screen.height}，上采样走 FSR）");
-                    }
-                    string rsTag = $"RenderScale={asset.renderScale:F2} ({Screen.width}x{Screen.height})";
-                    if (!s_report.Contains(rsTag))
-                        s_report.Add(rsTag);
+                    float old = asset.renderScale;
+                    asset.renderScale = ceiling;
+                    if (cfg.verboseLog)
+                        Log($"RenderScale {old:F2} -> {ceiling:F2}（屏幕 {Screen.width}×{Screen.height}，像素上限 {s_pixelCapScale:F2} / 用户目标 {s_userTargetRenderScale:F2}，上采样走 FSR）");
                 }
+                s_lastHelperAppliedScale = asset.renderScale;
+                string rsTag = $"RenderScale={asset.renderScale:F2} ({Screen.width}x{Screen.height})";
+                if (!s_report.Contains(rsTag))
+                    s_report.Add(rsTag);
                 EnsureFsrUpscalingIfScaled(asset, GraphicsSettingsController.Ins, asset.renderScale);
             }
             catch (Exception e) { LogOnce($"RenderScale 写入失败：{e.Message}"); }

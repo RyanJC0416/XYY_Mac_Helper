@@ -70,11 +70,32 @@ namespace Performance.MacGPU
         [Tooltip("同时开启 GTAO 与 HBAO 时禁用重复的 HorizonBasedAmbientOcclusionFeature，避免双份全屏 AO 开销。")]
         public bool disableRedundantAoOnMac = true;
 
-        [Tooltip("禁用平面反射（SsprRendererFeature）：每个反射平面会在 CPU 上重跑一遍全场景剔除与绘制；关闭后水面仍保留 SSR 反射。")]
+        [Header("Mac 特性细粒度开关（默认保守关闭，便于逐梯队对比实测）")]
+        [Tooltip("【第一梯队·聚合总开关】保留向后兼容；置 false 将放开全部 3 项第一梯队修饰 Pass（投射云影 / CurlWind / 场景交互）。\n"
+                 + "保持 true 时，可单独把下方某一项置 false 做单项画质/帧时对照测。")]
+        public bool disableHeavySecondaryPassesOnMac = true;
+
+        [Tooltip("【第一梯队】禁用投射云影（CloudShadowRendererFeature / ProjectedCloudShadowsRendererFeature）。")]
+        public bool disableProjectedCloudShadowsOnMac = true;
+
+        [Tooltip("【第一梯队】禁用 CurlWind 局部风场（WindSimulationRendererFeature）。")]
+        public bool disableWindSimulationOnMac = true;
+
+        [Tooltip("【第一梯队】禁用场景交互足迹（SceneInteractionRendererFeature）。")]
+        public bool disableSceneInteractionOnMac = true;
+
+        [Tooltip("【第二梯队】禁用平面反射（SsprRendererFeature）：每个反射平面会带来额外渲染/计算开销；关闭后水面仍保留 SSR 反射。")]
         public bool disablePlanarReflectionOnMac = true;
 
-        [Tooltip("关闭重型修饰 Pass（CurlWind / 场景交互足迹 / 重复云影），保留主阴影、天空雾、体积云、草地、水面 SSR 与技能特效。")]
-        public bool disableHeavySecondaryPassesOnMac = true;
+        [Tooltip("【第二梯队】强制禁用 SSGI RendererFeature（与 maxGIQuality 区分：需同时置 false 且 maxGIQuality >= 1 才在 Mac 上灰度开启 SSGI）。")]
+        public bool disableSsgiFeatureOnMac = true;
+
+        [Tooltip("【第三梯队·高危】禁用 GPU 粒子（[Engine]GPU Particle / MegaParticlesFeature）。\n"
+                 + "历史 Metal Compute 高危项，默认关闭；可单独置 false 配合 ef_zd_pc0203_comm_m_dj_skill_01_xuli_001.prefab 等做 Metal Validation 专项验证。")]
+        public bool disableGpuParticlesOnMac = true;
+
+        [Tooltip("【第三梯队·高危】禁用粒子云（ParticleCloudRendererFeature），默认关闭。")]
+        public bool disableParticleCloudOnMac = true;
 
         [Tooltip("Apple Silicon TBDR 带宽优化：启用 URP StoreActionsOptimization.Discard，避免不必要的片上瓦片回写显存。")]
         public bool optimizeMetalStoreActions = true;
