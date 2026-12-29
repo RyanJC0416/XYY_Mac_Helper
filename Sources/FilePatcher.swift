@@ -41,6 +41,7 @@ enum AdaptationCatalog {
         "volumetric_clouds_metal",
         "ssgi_ssr_metal_nan_guard",
         "graphics_settings_macos",
+        "input_macos",
         "osx_standalone_build",
         "bintools_macos",
         "p4_tool_macos",
@@ -70,6 +71,13 @@ enum AdaptationCatalog {
                 title: "画质调试面板 (F2)",
                 subtitle: "macOS F2 入口、设备信息防崩与 NVIDIA 项置灰回退",
                 icon: "slider.horizontal.3"
+            )
+        case "input_macos":
+            return PatchPackMeta(
+                packName: packName,
+                title: "输入系统 macOS 兼容",
+                subtitle: "屏蔽 macOS CapsLock 亮灯锁存态导致的吞键、自爆/血遁误触与切窗输入卡死",
+                icon: "keyboard.fill"
             )
         case "osx_standalone_build":
             return PatchPackMeta(
@@ -173,6 +181,8 @@ enum AdaptationCatalog {
         case "ssr-metal-nan-guard": return "SSR 粗糙度除零、零向量归一化、边缘下溢与历史帧 NaN 清洗"
         case "ssgi-metal-nan-guard": return "SSGI +Inf/NaN 全链路拦截（防 RgbToHsv 溢出闪白球）"
         case "diffuse-denoiser-metal-nan-guard": return "SSGI 降噪 sigma 防除零、远景过滤与 R11G11B10f 清洗"
+        case "input-action-base-macos-capslock": return "macOS 屏蔽 CapsLock 亮灯锁存态修饰判定与误触（防 1/2/3 法宝与左键被吞及误触自爆/血遁）"
+        case "input-system-manager-macos-capslock-resume": return "macOS 切回窗口恢复输入时忽略 CapsLock 亮灯态（防永久卡在等待按键释放）"
         default: return shortenPath(patch.relativePath, keep: 3)
         }
     }
