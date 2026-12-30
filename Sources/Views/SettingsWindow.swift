@@ -4,6 +4,7 @@ import AppKit
 /// 独立 Mac 适配页面（工作台侧栏「Mac 适配」）
 struct RenderAdaptPageView: View {
     @EnvironmentObject var state: AppState
+    @State private var focusAttentionToken: Int = 0
 
     private var targets: [InjectorTarget] { state.injectorTargets.scriptsWithMetaMerged }
     private var totalRules: Int {
@@ -12,14 +13,23 @@ struct RenderAdaptPageView: View {
     private var contentPending: Bool { targets.contains { $0.status == .drift || $0.status == .missing } }
     private var p4Pending: Bool { state.injectSummary.p4Known && !state.injectSummary.notInP4.isEmpty }
     private var patchPending: Bool { state.injectSummary.patchesPending > 0 }
+    private var hasPatchConflict: Bool { !state.injectSummary.patchProblems.isEmpty }
     private var pending: Bool { contentPending || p4Pending || patchPending }
+    private var needsAttention: Bool { pending || hasPatchConflict }
     private var busy: Bool { state.busy.contains(.injector) || state.busy.contains(.p4) }
 
     private var primaryTitle: String {
         if contentPending { return "注入到工程" }
         if p4Pending { return "补加到 CL" }
         if patchPending { return "立即打补丁" }
+        if hasPatchConflict { return "查看锚点冲突" }
         return "已全部就绪"
+    }
+
+    private var primaryIcon: String {
+        if pending { return "square.and.arrow.down" }
+        if hasPatchConflict { return "exclamationmark.triangle.fill" }
+        return "checkmark.circle.fill"
     }
 
     var body: some View {
@@ -54,25 +64,29 @@ struct RenderAdaptPageView: View {
                     .disabled(busy)
 
                     Button {
-                        state.applyInnerSafe()
+                        if pending {
+                            state.applyInnerSafe()
+                        } else if hasPatchConflict {
+                            focusAttentionToken += 1
+                        }
                     } label: {
                         if state.busy.contains(.apply) {
                             ProgressView().controlSize(.mini)
                         } else {
-                            Label(primaryTitle, systemImage: pending ? "square.and.arrow.down" : "checkmark.circle.fill")
+                            Label(primaryTitle, systemImage: primaryIcon)
                                 .font(.system(size: 11))
                         }
                     }
                     .buttonStyle(HIGProminentButtonStyle())
                     .controlSize(.small)
                     .fixedSize()
-                    .disabled(!pending || state.unityProjectPath.isEmpty || state.busy.contains(.apply))
+                    .disabled(!needsAttention || state.unityProjectPath.isEmpty || state.busy.contains(.apply))
                 }
             }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Metric.gap) {
-                    InjectSettings()
+                    InjectSettings(focusAttentionToken: focusAttentionToken)
                 }
                 .padding(Theme.Metric.windowPad)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -567,6 +581,7 @@ enum AdaptFilterMode: String, CaseIterable, Identifiable, Hashable {
 }
 
 struct InjectSettings: View {
+    var focusAttentionToken: Int = 0
     @EnvironmentObject var state: AppState
     @State private var filter: AdaptFilterMode = .all
     @State private var query: String = ""
@@ -785,6 +800,11 @@ struct InjectSettings: View {
         }
         .onChange(of: patchRows.count) { _, _ in
             syncDefaultExpansion(force: false)
+        }
+        .onChange(of: focusAttentionToken) { _, _ in
+            filter = .attention
+            query = ""
+            syncDefaultExpansion(force: true)
         }
     }
 

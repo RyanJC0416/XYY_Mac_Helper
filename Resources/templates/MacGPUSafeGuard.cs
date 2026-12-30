@@ -1288,6 +1288,7 @@ namespace Performance.MacGPU
             int oldLoad = pre != null ? pre.loadPerFrame : 0;
             int oldNode = pre != null ? (int)pre.nodeNumPerChunk : 0;
             var qualField = pre != null ? FindField(pre.GetType(), "qualityLevel") : null;
+            var level0NodeSizeField = pre != null ? FindField(pre.GetType(), "level0NodeSize") : null;
             string oldQual = qualField != null ? (qualField.GetValue(pre)?.ToString() ?? "-") : "n/a";
             var oldDs = rm != null ? rm.downSampleMode : CloudsDownSampleMode.Half;
 
@@ -1298,13 +1299,13 @@ namespace Performance.MacGPU
                 if (tier == 1)
                 {
                     pre.nodeNumPerChunk = VolumetricCloudsPrecomputeSettings.NODE_NUMS._32;
-                    pre.level0NodeSize = 4f;
+                    SetFloatFieldIfPresent(pre, level0NodeSizeField, 4f);
                     SetEnumFieldIfPresent(pre, qualField, "Low");
                 }
                 else if (tier == 2)
                 {
                     pre.nodeNumPerChunk = VolumetricCloudsPrecomputeSettings.NODE_NUMS._64;
-                    pre.level0NodeSize = 4f;
+                    SetFloatFieldIfPresent(pre, level0NodeSizeField, 4f);
                     SetEnumFieldIfPresent(pre, qualField, "Mid");
                 }
                 if (pre.loadPerFrame > targetLoad)
@@ -1357,6 +1358,16 @@ namespace Performance.MacGPU
             try
             {
                 field.SetValue(target, Enum.Parse(field.FieldType, enumName, ignoreCase: true));
+            }
+            catch { }
+        }
+
+        private static void SetFloatFieldIfPresent(object target, System.Reflection.FieldInfo field, float value)
+        {
+            if (target == null || field == null || field.FieldType != typeof(float)) return;
+            try
+            {
+                field.SetValue(target, value);
             }
             catch { }
         }

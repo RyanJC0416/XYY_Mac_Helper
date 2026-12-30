@@ -42,8 +42,8 @@
   "relativePath": "UserPackages/com.unity.render-pipelines.universal@14.0.12/Shaders/RendererFeatures/VolumetricCloudsSystem/Trace/VolumetricCloudsRayMarch.hlsl",
   "rules": [
    {
-    "find": "        while (currentIndex < stepBudget && currentDistance < totalDistance)\n        {\n            float rayT = rayMarchRange.start + currentDistance;\n#if SPHERE_FAR_TAIL\n            // 步长网格从壳入口排开。跨过切换距离的前一步留给实时，之后改查图集或由烘焙核接着走。\n            if (_SphereFarBakeTail)\n            {\n                // 跳过不占主步数，落到网格上第一格已经跨过切换距离的位置。\n                if (rayT < _SphereFarSwitchDistance)\n                {\n                    if (!(stepS > 0.0))\n                        break;\n                    float remain = _SphereFarSwitchDistance - rayT;\n                    int n = (int)floor((remain - 1e-3) / stepS) + 1;\n                    if (n < 1)\n                        n = 1;\n                    currentDistance += n * stepS;\n                    continue;\n                }\n            }",
-    "replace": "        // [XYY_Mac_Helper] 单调硬上限，防止粗/精步回退或远景跳过在浮点边界下触发 Metal GPU 死循环。\n        int guardIter = 0;\n        int maxGuardIter = max(stepBudget * 2, 64);\n        while (currentIndex < stepBudget && currentDistance < totalDistance && guardIter < maxGuardIter)\n        {\n            guardIter++;\n            float rayT = rayMarchRange.start + currentDistance;\n#if SPHERE_FAR_TAIL\n            // 步长网格从壳入口排开。跨过切换距离的前一步留给实时，之后改查图集或由烘焙核接着走。\n            if (_SphereFarBakeTail)\n            {\n                // 跳过不占主步数，落到网格上第一格已经跨过切换距离的位置。\n                if (rayT < _SphereFarSwitchDistance)\n                {\n                    if (!(stepS > 0.0))\n                        break;\n                    float remain = _SphereFarSwitchDistance - rayT;\n                    int n = (int)floor((remain - 1e-3) / stepS) + 1;\n                    if (n < 1)\n                        n = 1;\n                    currentDistance = max(currentDistance + n * stepS, (_SphereFarSwitchDistance - rayMarchRange.start) + 1e-2);\n                    continue;\n                }\n            }"
+    "find": "        while (currentIndex < stepBudget && currentDistance < totalDistance)\n        {\n            float rayT = rayMarchRange.start + currentDistance;",
+    "replace": "        // [XYY_Mac_Helper] 单调硬上限，防止粗/精步回退或远景跳过在浮点边界下触发 Metal GPU 死循环。\n        int guardIter = 0;\n        int maxGuardIter = max(stepBudget * 2, 64);\n        while (currentIndex < stepBudget && currentDistance < totalDistance && guardIter < maxGuardIter)\n        {\n            guardIter++;\n            float rayT = rayMarchRange.start + currentDistance;"
    }
   ]
  },
@@ -62,8 +62,8 @@
   "relativePath": "UserPackages/com.unity.render-pipelines.universal@14.0.12/Shaders/RendererFeatures/VolumetricCloudsSystem/VolumetricCloudsReproject.compute",
   "rules": [
    {
-    "find": "    // 3) 写回中间分辨率缓冲\n    finalColor.a = saturate(finalColor.a);\n    finalCloudDepth = finalColor.a == 1.0 ? UNITY_RAW_FAR_CLIP_VALUE : finalCloudDepth;",
-    "replace": "    // 3) 写回中间分辨率缓冲\n    // [XYY_Mac_Helper] 防止任意单帧 NaN/Inf 进入 0.95 权重时域历史缓存导致持久块状闪烁。\n    if (any(isnan(finalColor)) || any(isinf(finalColor)))\n        finalColor = float4(0.0, 0.0, 0.0, 1.0);\n    finalColor.a = saturate(finalColor.a);\n    if (isnan(finalCloudDepth) || isinf(finalCloudDepth))\n        finalCloudDepth = 0.0;\n    finalCloudDepth = finalColor.a == 1.0 ? UNITY_RAW_FAR_CLIP_VALUE : finalCloudDepth;"
+    "find": "    finalColor.a = saturate(finalColor.a);\n    finalCloudDepth = finalColor.a == 1.0 ? UNITY_RAW_FAR_CLIP_VALUE : finalCloudDepth;\n    _CloudsLightingTextureRW[intermediateCoord] = finalColor;",
+    "replace": "    // [XYY_Mac_Helper] 防止任意单帧 NaN/Inf 进入 0.95 权重时域历史缓存导致持久块状闪烁。\n    if (any(isnan(finalColor)) || any(isinf(finalColor)))\n        finalColor = float4(0.0, 0.0, 0.0, 1.0);\n    finalColor.a = saturate(finalColor.a);\n    if (isnan(finalCloudDepth) || isinf(finalCloudDepth))\n        finalCloudDepth = 0.0;\n    finalCloudDepth = finalColor.a == 1.0 ? UNITY_RAW_FAR_CLIP_VALUE : finalCloudDepth;\n    _CloudsLightingTextureRW[intermediateCoord] = finalColor;"
    }
   ]
  }
