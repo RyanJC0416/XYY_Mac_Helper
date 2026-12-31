@@ -1322,7 +1322,7 @@ def fetch_cl_opened_and_shelf(
         head_rev = str(r.get("headRev", ""))
         act = str(r.get("action", ""))
         stale = bool(have_rev and head_rev and have_rev != head_rev)
-        unresolved = str(r.get("unresolved", "")) != ""
+        unresolved = "unresolved" in r
         srel = to_stream_relative(dp, stream_root)
         opened.append(
             {
@@ -1432,6 +1432,8 @@ def cmd_list_cls(p4: P4Runner) -> dict[str, Any]:
 
     cls: list[dict[str, Any]] = []
 
+    resolved_depots: list[str] = []
+
     # Check default CL opened count
     def_opened, _ = fetch_cl_opened_and_shelf(p4, "default", stream_root)
     cls.append(
@@ -1453,6 +1455,10 @@ def cmd_list_cls(p4: P4Runner) -> dict[str, Any]:
         all_opened = p4.run_json(["fstat", "-Ro", "//..."], allow_fail=True)
         opened_by_cl: dict[str, list[dict[str, Any]]] = {}
         for rec in all_opened:
+            # Tagged fstat emits empty-string flags. A partially resolved file can carry both.
+            if (rec.get("depotFile") and "resolved" in rec and "unresolved" not in rec
+                    and rec.get("haveRev") and rec["haveRev"] == rec.get("headRev")):
+                resolved_depots.append(rec["depotFile"])
             c = str(rec.get("change", "default"))
             opened_by_cl.setdefault(c, []).append(rec)
 
@@ -1466,7 +1472,7 @@ def cmd_list_cls(p4: P4Runner) -> dict[str, Any]:
             stale_cnt = sum(
                 1 for o in olist if o.get("haveRev") and o.get("headRev") and str(o["haveRev"]) != str(o["headRev"])
             )
-            unres_cnt = sum(1 for o in olist if str(o.get("unresolved", "")) != "")
+            unres_cnt = sum(1 for o in olist if "unresolved" in o)
             # Fast shelf check via `p4 describe -s -S <cid>` avoids full fstat per CL
             sh_cnt = sum(
                 1 for r in p4.run_json(["fstat", "-e", cid, "-Rs", "//..."], allow_fail=True)
@@ -1484,7 +1490,7 @@ def cmd_list_cls(p4: P4Runner) -> dict[str, Any]:
                 }
             )
 
-    return {"cls": cls}
+    return {"cls": cls, "resolved_depots": resolved_depots}
 
 
 def cmd_cl_detail(p4: P4Runner, cl: str, check_server_url: Optional[str]) -> dict[str, Any]:

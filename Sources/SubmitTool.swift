@@ -81,6 +81,7 @@ struct SubmitCLSummary: Codable, Identifiable, Hashable {
 
 struct SubmitCLListResult: Codable {
     let cls: [SubmitCLSummary]
+    let resolved_depots: [String]?
 }
 
 struct SubmitFileItem: Codable, Identifiable, Hashable {

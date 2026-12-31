@@ -326,7 +326,7 @@ struct SubmitView: View {
                 }
                 .controlSize(.small)
                 .fixedSize()
-                .help("刷新 Pending CL 与服务端状态")
+                .help("刷新 Pending CL、已解决冲突与服务端状态")
                 .disabled(loadingInfo || state.submitLogStore.isRunning)
             }
         }
@@ -1117,6 +1117,7 @@ struct SubmitView: View {
     }
 
     private func refreshAll() {
+        let conflictsAtStart = state.submitLogStore.syncConflicts
         loadingInfo = true
         bannerError = nil
         let portArg = effectivePort
@@ -1152,6 +1153,13 @@ struct SubmitView: View {
                     subcommandArgs: ["list-cls", "--json"]
                 )
                 self.cls = listRes.cls
+                let store = state.submitLogStore
+                if !conflictsAtStart.isEmpty, !store.isRunning,
+                   store.syncConflicts == conflictsAtStart,
+                   let resolved = listRes.resolved_depots, !resolved.isEmpty {
+                    let verified = Set(resolved)
+                    store.syncConflicts.removeAll { $0.is_opened && verified.contains($0.depotFile) }
+                }
                 self.loadingInfo = false
 
                 if self.selectedCL.isEmpty || !listRes.cls.contains(where: { $0.cl == self.selectedCL }) {
